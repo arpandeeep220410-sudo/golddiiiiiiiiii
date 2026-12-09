@@ -32,25 +32,30 @@ from aiogram.types import (
 )
 
 # ==============================================================================
-# CONFIGURATION (SET BOT_TOKEN & ADMIN_ID IN RAILWAY ENV OR HERE)
+# CONFIGURATION (HARDCODED FALLBACKS + ENV OVERRIDE SUPPORT)
 # ==============================================================================
-BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
-ADMIN_ID = int(os.getenv("ADMIN_ID", "1856777407").strip() or "1856777407")[cite: 3]
+BOT_TOKEN = (
+    os.getenv("BOT_TOKEN") or "9161486220:AAH29ubkv1u4jxxZqzs7SSarZine2y15vFs"
+).strip()
+
+ADMIN_ID = int(
+    (os.getenv("ADMIN_ID") or "1856777407").strip()
+)
 
 DEFAULT_DATA_DIR = "/data" if os.path.isdir("/data") else "./data"
-DATA_DIR = os.getenv("DATA_DIR", DEFAULT_DATA_DIR).strip() or DEFAULT_DATA_DIR
+DATA_DIR = (os.getenv("DATA_DIR") or DEFAULT_DATA_DIR).strip() or DEFAULT_DATA_DIR
 os.makedirs(DATA_DIR, exist_ok=True)
-DB_PATH = os.getenv("DB_PATH", os.path.join(DATA_DIR, "golddrop_reg_bot.db")).strip()[cite: 3]
+DB_PATH = (os.getenv("DB_PATH") or os.path.join(DATA_DIR, "golddrop_reg_bot.db")).strip()
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))[cite: 3]
-DEFAULT_PHOTO_PATH = os.getenv("PHOTO_PATH", os.path.join(BASE_DIR, "photo.jpg")).strip()
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DEFAULT_PHOTO_PATH = (os.getenv("PHOTO_PATH") or os.path.join(BASE_DIR, "photo.jpg")).strip()
 
 BASE_URL = "https://golddropgolddhamaka.com"
-IP_API_KEY = os.getenv("IP_API_KEY", "W3uwTeHN4EN2hAd").strip()
-MASTER_KEY = os.getenv("MASTER_KEY", "1435467957").strip()
-REFERRAL_CODE = os.getenv("REFERRAL_CODE", "KKD2LS01261026").strip()
-XSOLVE_API_URL = os.getenv("XSOLVE_API_URL", "https://api.xsolve.me/task").strip()
-DEFAULT_TURNSTILE_SITEKEY = os.getenv("TURNSTILE_SITEKEY", "0x4AAAAAAA").strip()
+IP_API_KEY = (os.getenv("IP_API_KEY") or "W3uwTeHN4EN2hAd").strip()
+MASTER_KEY = (os.getenv("MASTER_KEY") or "1435467957").strip()
+REFERRAL_CODE = (os.getenv("REFERRAL_CODE") or "KKD2LS01261026").strip()
+XSOLVE_API_URL = (os.getenv("XSOLVE_API_URL") or "https://api.xsolve.me/task").strip()
+DEFAULT_TURNSTILE_SITEKEY = (os.getenv("TURNSTILE_SITEKEY") or "0x4AAAAAAA").strip()
 
 PINCODES = ["500001", "509412", "501101", "505532"]
 _pincode_iter = itertools.cycle(PINCODES)
@@ -404,7 +409,7 @@ def fetch_turnstile_sitekey_sync(sess: requests.Session) -> str:
 
 def solve_xsolve_sync(api_key: str, sitekey: str, page_url: str = BASE_URL + "/") -> Tuple[Optional[str], str]:
     if not api_key:
-        return None, "XSolve API Key सेट नहीं है।"
+        return None, "XSolve API Key set nahi hai."
 
     headers = {
         "X-Api-Key": api_key.strip(),
@@ -1162,9 +1167,9 @@ async def cb_admin_panel(callback: CallbackQuery) -> None:
 
 async def main() -> None:
     if not BOT_TOKEN:
-        raise RuntimeError("BOT_TOKEN environment variable is missing!")
+        raise RuntimeError("BOT_TOKEN is missing!")
     if ADMIN_ID == 0:
-        logger.warning("ADMIN_ID is 0! Set ADMIN_ID env var to receive approval & win alerts.")
+        logger.warning("ADMIN_ID is 0!")
 
     init_db()
     bot = Bot(
