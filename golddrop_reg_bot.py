@@ -32,15 +32,12 @@ from aiogram.types import (
 )
 
 # ==============================================================================
-# CONFIGURATION (HARDCODED FALLBACKS + ENV OVERRIDE SUPPORT)
+# CONFIGURATION
 # ==============================================================================
 BOT_TOKEN = (
     os.getenv("BOT_TOKEN") or "9161486220:AAH29ubkv1u4jxxZqzs7SSarZine2y15vFs"
 ).strip()
-
-ADMIN_ID = int(
-    (os.getenv("ADMIN_ID") or "1856777407").strip()
-)
+ADMIN_ID = int((os.getenv("ADMIN_ID") or "1856777407").strip())
 
 DEFAULT_DATA_DIR = "/data" if os.path.isdir("/data") else "./data"
 DATA_DIR = (os.getenv("DATA_DIR") or DEFAULT_DATA_DIR).strip() or DEFAULT_DATA_DIR
@@ -54,29 +51,20 @@ BASE_URL = "https://golddropgolddhamaka.com"
 IP_API_KEY = (os.getenv("IP_API_KEY") or "W3uwTeHN4EN2hAd").strip()
 MASTER_KEY = (os.getenv("MASTER_KEY") or "1435467957").strip()
 REFERRAL_CODE = (os.getenv("REFERRAL_CODE") or "KKD2LS01261026").strip()
-XSOLVE_API_URL = (os.getenv("XSOLVE_API_URL") or "https://api.xsolve.me/task").strip()
-DEFAULT_TURNSTILE_SITEKEY = (os.getenv("TURNSTILE_SITEKEY") or "0x4AAAAAAA").strip()
+
+# Solver config (SolveGate + XSolve support)
+DEFAULT_TURNSTILE_SITEKEY = (
+    os.getenv("TURNSTILE_SITEKEY") or "0x4AAAAAAGE1rl5Luu7yDEl0"
+).strip()
+SOLVEGATE_API_URL = (
+    os.getenv("SOLVEGATE_API_URL") or "https://api.solvegate.io/v1/solve"
+).strip()
+XSOLVE_API_URL = (
+    os.getenv("XSOLVE_API_URL") or "https://api.xsolve.me/task"
+).strip()
 
 PINCODES = ["500001", "509412", "501101", "505532"]
 _pincode_iter = itertools.cycle(PINCODES)
-
-FIRST_NAMES = [
-    "Aarav", "Aditya", "Akash", "Amit", "Ankit", "Arjun", "Arnav", "Aryan", "Ashish", "Ayush",
-    "Dev", "Dhruv", "Gaurav", "Harsh", "Hemant", "Ishaan", "Karan", "Krishna", "Kunal", "Manish",
-    "Mohit", "Neeraj", "Nikhil", "Nitin", "Om", "Pranav", "Prateek", "Rahul", "Raj", "Rajesh",
-    "Ravi", "Ritesh", "Rohit", "Rohan", "Sachin", "Sagar", "Sahil", "Sanjay", "Shivam", "Shubham",
-    "Siddharth", "Sourav", "Sumit", "Suresh", "Tarun", "Uday", "Varun", "Vikas", "Vikram", "Vivek",
-    "Aishwarya", "Akanksha", "Anjali", "Anushka", "Deepa", "Divya", "Gauri", "Ishita", "Jyoti",
-    "Kajal", "Kavita", "Kritika", "Lata", "Mansi", "Meera", "Namrata", "Neha", "Nisha", "Palak",
-    "Payal", "Pooja", "Priya", "Radha", "Renu", "Riya", "Sakshi", "Sapna", "Shweta", "Simran",
-    "Sneha", "Sonam", "Sunita", "Swati", "Tanvi", "Tanya", "Usha", "Vandana", "Varsha", "Vidya", "Zara",
-]
-LAST_NAMES = [
-    "Agarwal", "Arora", "Bansal", "Batra", "Bhatt", "Chauhan", "Chawla", "Chopra", "Desai", "Dubey",
-    "Garg", "Goyal", "Gupta", "Jain", "Joshi", "Kapoor", "Kaur", "Khatri", "Kumar", "Mahajan",
-    "Malhotra", "Mehta", "Mishra", "Mittal", "Nair", "Pandey", "Patel", "Pillai", "Rai", "Rawat",
-    "Reddy", "Saxena", "Shah", "Sharma", "Shukla", "Singh", "Sinha", "Srivastava", "Tiwari", "Verma",
-]
 
 HEADERS_BROWSER = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36",
@@ -113,16 +101,14 @@ def load_repo_photo_bytes() -> Optional[bytes]:
             with open(path, "rb") as f:
                 data = f.read()
                 if data:
-                    logger.info("Loaded default photo from %s (%d bytes)", path, len(data))
                     return data
-    logger.warning("photo.jpg not found! Place photo.jpg in the repository root.")
     return None
 
 
 REPO_PHOTO_BYTES: Optional[bytes] = load_repo_photo_bytes()
 
 # ==============================================================================
-# SQLITE DATABASE (USERS, APPROVALS, STATS & WIN CODES)
+# SQLITE DATABASE
 # ==============================================================================
 db_lock = asyncio.Lock()
 
@@ -335,7 +321,7 @@ async def get_all_wins() -> List[Dict[str, Any]]:
 
 
 # ==============================================================================
-# GOLDROP & XSOLVE API LOGIC
+# SOLVER LOGIC (FROM goldrun.py) + GOLDROP REGISTRATION FLOW
 # ==============================================================================
 def next_pincode() -> str:
     return str(next(_pincode_iter))
@@ -379,7 +365,7 @@ def encode_payload(payload_dict: Dict[str, Any], data_key: str) -> Tuple[str, st
     return f"{t_b64}.{json_b64}.{part2}", t
 
 
-def _extract_xsolve_token(data: Any) -> Optional[str]:
+def _extract_token(data: Any) -> Optional[str]:
     if not isinstance(data, dict):
         return None
     for k in ("token", "solution", "result", "data", "cf_turnstile_response"):
@@ -387,85 +373,104 @@ def _extract_xsolve_token(data: Any) -> Optional[str]:
         if isinstance(v, str) and len(v) > 20:
             return v
         if isinstance(v, dict):
-            nested = _extract_xsolve_token(v)
+            nested = _extract_token(v)
             if nested:
                 return nested
     return None
 
 
-def fetch_turnstile_sitekey_sync(sess: requests.Session) -> str:
-    try:
-        r = sess.get(BASE_URL + "/", headers=HEADERS_BROWSER, timeout=10)
-        m = re.search(r'data-sitekey=["\']([^"\']+)["\']', r.text)
-        if m:
-            return m.group(1).strip()
-        m2 = re.search(r'sitekey["\']?\s*[:=]\s*["\'](0x[0-9A-Za-z_-]+)["\']', r.text)
-        if m2:
-            return m2.group(1).strip()
-    except Exception:
-        pass
-    return DEFAULT_TURNSTILE_SITEKEY
+def solve_turnstile_solver_logic(
+    api_key: str,
+    sitekey: str = DEFAULT_TURNSTILE_SITEKEY,
+    page_url: str = f"{BASE_URL}/register",
+    timeout: int = 90,
+) -> Tuple[Optional[str], str]:
+    """
+    goldrun.py solver logic adapted for XSolve / SolveGate keys:
+    - sk_live_ / sk_test_ keys hit SolveGate API
+    - Other keys hit XSolve API
+    """
+    key = (api_key or "").strip()
+    if not key:
+        return None, "API Key set nahi hai."
 
-
-def solve_xsolve_sync(api_key: str, sitekey: str, page_url: str = BASE_URL + "/") -> Tuple[Optional[str], str]:
-    if not api_key:
-        return None, "XSolve API Key set nahi hai."
+    if key.startswith(("sk_live_", "sk_test_")):
+        if key.startswith("sk_test_"):
+            return None, "Sandbox (sk_test_) key real gate solve nahi kar sakti."
+        try:
+            r = requests.post(
+                SOLVEGATE_API_URL,
+                json={"gate": "turnstile", "sitekey": sitekey, "url": page_url},
+                headers={
+                    "Authorization": f"Bearer {key}",
+                    "Content-Type": "application/json",
+                },
+                timeout=timeout,
+            )
+            if r.status_code != 200:
+                return None, f"SolveGate HTTP {r.status_code}"
+            data = r.json() if r.content else {}
+            tok = _extract_token(data)
+            if str(data.get("status", "")).lower() in ("solved", "success", "ready") and tok:
+                return tok, "OK"
+            return None, str(data.get("error") or data.get("message") or "SolveGate failed")
+        except Exception as e:
+            return None, f"SolveGate error: {e}"
 
     headers = {
-        "X-Api-Key": api_key.strip(),
-        "Authorization": f"Bearer {api_key.strip()}",
+        "X-Api-Key": key,
+        "Authorization": f"Bearer {key}",
         "Content-Type": "application/json",
     }
     payload = {
         "mode": "turnstile",
         "url": page_url,
         "sitekey": sitekey,
-        "apiKey": api_key.strip(),
+        "apiKey": key,
     }
-
     try:
         r = requests.post(XSOLVE_API_URL, json=payload, headers=headers, timeout=30)
         data = r.json() if r.content else {}
     except Exception as e:
         return None, f"XSolve connection error: {e}"
 
-    token = _extract_xsolve_token(data)
-    if token:
-        return token, "OK"
+    tok = _extract_token(data)
+    if tok:
+        return tok, "OK"
 
     task_id = data.get("taskId") or data.get("task_id") or data.get("id")
     if task_id:
+        deadline = time.time() + max(15, timeout)
         result_urls = [
             f"{XSOLVE_API_URL}/{task_id}",
             XSOLVE_API_URL.replace("/task", "/result"),
         ]
-        for _ in range(25):
+        while time.time() < deadline:
             time.sleep(2.0)
             for u in result_urls:
                 try:
                     if u.endswith("/result"):
                         pr = requests.post(
                             u,
-                            json={"taskId": task_id, "apiKey": api_key.strip()},
+                            json={"taskId": task_id, "apiKey": key},
                             headers=headers,
                             timeout=15,
                         )
                     else:
                         pr = requests.get(u, headers=headers, timeout=15)
                     if pr.status_code == 200:
-                        pdata = pr.json()
-                        tok = _extract_xsolve_token(pdata)
-                        if tok:
-                            return tok, "OK"
-                        status = str(pdata.get("status", "")).lower()
-                        if status in ("failed", "error"):
+                        pdata = pr.json() if pr.content else {}
+                        ptok = _extract_token(pdata)
+                        if ptok:
+                            return ptok, "OK"
+                        if str(pdata.get("status", "")).lower() in ("failed", "error"):
                             return None, str(pdata.get("error") or pdata.get("message") or "XSolve failed")
                 except Exception:
                     continue
-        return None, "XSolve captcha timeout"
+        return None, "Solver timeout"
 
     err = data.get("message") or data.get("error") or f"HTTP {r.status_code}"
-    return None, f"XSolve error: {err}"
+    return None, f"Solver error: {err}"
 
 
 def start_registration_sync(xsolve_key: str, name: str, mobile: str) -> Dict[str, Any]:
@@ -512,8 +517,11 @@ def start_registration_sync(xsolve_key: str, name: str, mobile: str) -> Dict[str
         r3.raise_for_status()
         decode_response(r3.json())
 
-        sitekey = fetch_turnstile_sitekey_sync(sess)
-        captcha_token, cap_err = solve_xsolve_sync(xsolve_key, sitekey, BASE_URL + "/")
+        captcha_token, cap_err = solve_turnstile_solver_logic(
+            api_key=xsolve_key,
+            sitekey=DEFAULT_TURNSTILE_SITEKEY,
+            page_url=f"{BASE_URL}/register",
+        )
         if not captcha_token:
             return {
                 "ok": False,
@@ -534,6 +542,7 @@ def start_registration_sync(xsolve_key: str, name: str, mobile: str) -> Dict[str
             "userKey": user_key,
             "turnstileToken": captcha_token,
             "cf-turnstile-response": captcha_token,
+            "token": captcha_token,
         }
         encoded, _ = encode_payload(payload_obj, data_key)
         ts = str(int(time.time() * 1000))
@@ -728,8 +737,8 @@ async def cmd_start(message: Message, state: FSMContext, bot: Bot) -> None:
         await message.answer(
             f"👑 <b>Welcome Admin ({fname})!</b>\n\n"
             f"• Saved Name: <b>{user.get('saved_name') or 'Not Set'}</b>\n"
-            f"• XSolve Key: <code>{mask_key(user.get('xsolve_key', ''))}</code>\n"
-            f"• Photo (`photo.jpg`): {'✅ Ready' if REPO_PHOTO_BYTES else '❌ Missing'}\n\n"
+            f"• Solver Key: <code>{mask_key(user.get('xsolve_key', ''))}</code>\n"
+            f"• Photo (<code>photo.jpg</code>): {'✅ Ready' if REPO_PHOTO_BYTES else '❌ Missing'}\n\n"
             "Neeche ke buttons se Claim Reward, Add Key ya Admin Panel kholein:",
             reply_markup=get_main_keyboard(uid),
         )
@@ -740,7 +749,7 @@ async def cmd_start(message: Message, state: FSMContext, bot: Bot) -> None:
         await message.answer(
             f"👋 <b>Welcome {fname}!</b>\n\n"
             f"• Saved Name: <b>{user.get('saved_name') or 'Not Set (👤 Set Name dabayein)'}</b>\n"
-            f"• XSolve Key: <code>{mask_key(user.get('xsolve_key', ''))}</code>\n\n"
+            f"• Solver Key: <code>{mask_key(user.get('xsolve_key', ''))}</code>\n\n"
             "Start karne ke liye pehle <b>👤 Set Name</b> aur <b>🔑 Add Key</b> set karein, phir <b>🎁 Claim Reward</b> dabayein.",
             reply_markup=get_main_keyboard(uid),
         )
@@ -786,7 +795,7 @@ async def cb_admin_auth(callback: CallbackQuery, bot: Bot) -> None:
             await bot.send_message(
                 target_uid,
                 "✅ <b>Aapka Access Approve Ho Gaya Hai!</b>\n\n"
-                "Ab aap neeche ke buttons se apna <b>Name</b> aur <b>XSolve API Key</b> set karke <b>🎁 Claim Reward</b> chala sakte hain.",
+                "Ab aap neeche ke buttons se apna <b>Name</b> aur <b>Solver API Key</b> set karke <b>🎁 Claim Reward</b> chala sakte hain.",
                 reply_markup=get_main_keyboard(target_uid),
             )
         except Exception:
@@ -830,7 +839,7 @@ async def handle_save_name(message: Message, state: FSMContext) -> None:
     await state.clear()
     await message.answer(
         f"✅ <b>Name Saved:</b> <code>{name}</code>\n"
-        "Ab agar XSolve Key set nahi hai to <b>🔑 Add Key</b> dabayein, warna seedha <b>🎁 Claim Reward</b> karein.",
+        "Ab agar Key set nahi hai to <b>🔑 Add Key</b> dabayein, warna seedha <b>🎁 Claim Reward</b> karein.",
         reply_markup=get_main_keyboard(message.from_user.id),
     )
 
@@ -843,8 +852,8 @@ async def btn_add_key(message: Message, state: FSMContext) -> None:
     await state.set_state(BotStates.waiting_key)
     cur = mask_key(user.get("xsolve_key", ""))
     await message.answer(
-        f"🔑 <b>Apni XSolve API Key Bhejein</b> (Current: <code>{cur}</code>)\n"
-        "Har user ki apni key alag save hoti hai aur usi se captcha solve hoga:"
+        f"🔑 <b>Apni Solver API Key Bhejein</b> (Current: <code>{cur}</code>)\n"
+        "XSolve ya SolveGate key save hogi:"
     )
 
 
@@ -855,12 +864,12 @@ async def handle_save_key(message: Message, state: FSMContext) -> None:
         return
     api_key = (message.text or "").strip()
     if len(api_key) < 8 or api_key.startswith("/"):
-        await message.answer("⚠️ Valid XSolve API Key bhejein:")
+        await message.answer("⚠️ Valid API Key bhejein:")
         return
     await set_user_key(message.from_user.id, api_key)
     await state.clear()
     await message.answer(
-        f"✅ <b>XSolve API Key Saved:</b> <code>{mask_key(api_key)}</code>\n"
+        f"✅ <b>API Key Saved:</b> <code>{mask_key(api_key)}</code>\n"
         "Ab <b>🎁 Claim Reward</b> dabakar number daalein.",
         reply_markup=get_main_keyboard(message.from_user.id),
     )
@@ -874,7 +883,7 @@ async def btn_my_stats(message: Message) -> None:
     await message.answer(
         f"📊 <b>Aapke Stats</b>\n\n"
         f"• Saved Name: <b>{user.get('saved_name') or 'Not Set'}</b>\n"
-        f"• XSolve Key: <code>{mask_key(user.get('xsolve_key', ''))}</code>\n"
+        f"• Solver Key: <code>{mask_key(user.get('xsolve_key', ''))}</code>\n"
         f"• Numbers Verified: <b>{user.get('verified_count', 0)}</b>\n"
         f"• Total Wins: <b>{user.get('win_count', 0)}</b>",
         reply_markup=get_main_keyboard(message.from_user.id),
@@ -889,16 +898,12 @@ async def btn_claim_reward(message: Message, state: FSMContext) -> None:
 
     if not user.get("saved_name"):
         await state.set_state(BotStates.waiting_name)
-        await message.answer(
-            "👤 Pehle apna <b>Name</b> set karein (ek hi baar karna hoga):\nApna Full Name bhejein:"
-        )
+        await message.answer("👤 Pehle apna <b>Name</b> set karein:\nApna Full Name bhejein:")
         return
 
     if not user.get("xsolve_key"):
         await state.set_state(BotStates.waiting_key)
-        await message.answer(
-            "🔑 Pehle apni <b>XSolve API Key</b> add karein:\nApni XSolve API Key bhejein:"
-        )
+        await message.answer("🔑 Pehle apni <b>Solver API Key</b> add karein:")
         return
 
     await state.set_state(BotStates.waiting_mobile)
@@ -928,7 +933,7 @@ async def handle_mobile_input(message: Message, state: FSMContext) -> None:
     status_msg = await message.answer(
         "⏳ <b>Processing...</b>\n"
         "• IP & Session create ho raha hai\n"
-        "• XSolve se Captcha solve ho raha hai\n"
+        "• Captcha solve ho raha hai\n"
         "• Registration & OTP bheja ja raha hai..."
     )
 
@@ -1168,8 +1173,6 @@ async def cb_admin_panel(callback: CallbackQuery) -> None:
 async def main() -> None:
     if not BOT_TOKEN:
         raise RuntimeError("BOT_TOKEN is missing!")
-    if ADMIN_ID == 0:
-        logger.warning("ADMIN_ID is 0!")
 
     init_db()
     bot = Bot(
