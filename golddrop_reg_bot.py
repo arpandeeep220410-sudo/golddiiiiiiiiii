@@ -1,7 +1,9 @@
 import asyncio
 import base64
+import datetime
 import hashlib
 import hmac
+import io
 import itertools
 import json
 import logging
@@ -9,9 +11,9 @@ import os
 import random
 import re
 import sqlite3
+import threading
 import time
-from datetime import datetime
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import requests
 from aiogram import Bot, Dispatcher, F, Router
@@ -30,6 +32,7 @@ from aiogram.types import (
     Message,
     ReplyKeyboardMarkup,
 )
+from PIL import Image
 
 # ==============================================================================
 # CONFIGURATION
@@ -46,22 +49,102 @@ DB_PATH = (os.getenv("DB_PATH") or os.path.join(DATA_DIR, "golddrop_reg_bot.db")
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_PHOTO_PATH = (os.getenv("PHOTO_PATH") or os.path.join(BASE_DIR, "photo.jpg")).strip()
+CUSTOM_PROXY_FILE = (os.getenv("PROXY_FILE") or "").strip()
 
 BASE_URL = "https://golddropgolddhamaka.com"
 IP_API_KEY = (os.getenv("IP_API_KEY") or "W3uwTeHN4EN2hAd").strip()
 MASTER_KEY = (os.getenv("MASTER_KEY") or "1435467957").strip()
 REFERRAL_CODE = (os.getenv("REFERRAL_CODE") or "KKD2LS01261026").strip()
 
-# Solver config (SolveGate + XSolve support)
 DEFAULT_TURNSTILE_SITEKEY = (
     os.getenv("TURNSTILE_SITEKEY") or "0x4AAAAAAGE1rl5Luu7yDEl0"
-).strip()
-SOLVEGATE_API_URL = (
-    os.getenv("SOLVEGATE_API_URL") or "https://api.solvegate.io/v1/solve"
 ).strip()
 XSOLVE_API_URL = (
     os.getenv("XSOLVE_API_URL") or "https://api.xsolve.me/task"
 ).strip()
+
+DEFAULT_ROTATING_PROXY = (
+    "http://res-in:pgw-4f8f01ae12a8367a146ae1ac0b284d4602ff4d6a716aaefa@gw.proxyrise.com:443"
+)
+PROXY_LIST_RAW = (os.getenv("PROXY_LIST") or "").strip()
+PROXY_URL_RAW = (os.getenv("PROXY_URL") or "").strip()
+
+
+def _parse_single_proxy(raw: str) -> str:
+    s = raw.strip()
+    if not s or s.startswith("#"):
+        return ""
+    if "://" in s:
+        return s
+    parts = s.split(":")
+    if len(parts) == 4:
+        host, port, user, pwd = [p.strip() for p in parts]
+        if host and port and user and pwd:
+            return f"http://{user}:{pwd}@{host}:{port}"
+    return f"http://{s}"
+
+
+def _load_proxy_file_lines() -> List[str]:
+    candidates = [
+        CUSTOM_PROXY_FILE,
+        os.path.join(BASE_DIR, "proxies.txt"),
+        os.path.join(os.getcwd(), "proxies.txt"),
+        os.path.join(DATA_DIR, "proxies.txt"),
+    ]
+    for path in candidates:
+        if path and os.path.isfile(path):
+            try:
+                with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                    lines = [ln.strip() for ln in f.read().splitlines() if ln.strip()]
+                if lines:
+                    return lines
+            except Exception:
+                continue
+    return []
+
+
+def _build_proxy_pool() -> List[str]:
+    raw_items: List[str] = []
+    if PROXY_LIST_RAW:
+        raw_items.extend(re.split(r"[\n,]+", PROXY_LIST_RAW))
+    if PROXY_URL_RAW:
+        raw_items.append(PROXY_URL_RAW)
+    raw_items.extend(_load_proxy_file_lines())
+
+    pool: List[str] = []
+    for item in raw_items:
+        parsed = _parse_single_proxy(item)
+        if parsed and parsed not in pool:
+            pool.append(parsed)
+
+    if not pool:
+        pool.append(DEFAULT_ROTATING_PROXY)
+    return pool
+
+
+PROXY_POOL: List[str] = _build_proxy_pool()
+_proxy_iter = itertools.cycle(PROXY_POOL) if PROXY_POOL else None
+_proxy_lock = threading.Lock()
+
+
+def pick_next_proxy() -> Optional[str]:
+    if not _proxy_iter:
+        return None
+    with _proxy_lock:
+        return next(_proxy_iter)
+
+
+def proxy_dict_for(proxy_url: Optional[str]) -> Optional[Dict[str, str]]:
+    if not proxy_url:
+        return None
+    return {"http": proxy_url, "https": proxy_url}
+
+
+def mask_proxy(proxy_url: Optional[str]) -> str:
+    if not proxy_url:
+        return "Direct (Railway IP)"
+    return re.sub(r"://([^:@]+):([^@]+)@", r"://***:***@", proxy_url)
+
 
 PINCODES = ["500001", "509412", "501101", "505532"]
 _pincode_iter = itertools.cycle(PINCODES)
@@ -82,12 +165,39 @@ HEADERS_BROWSER = {
 }
 
 CHARSET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+API_KEY_REGEX = re.compile(r"^[a-fA-F0-9]{32}$")
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(levelname)s | %(message)s",
 )
 logger = logging.getLogger("golddrop_reg_bot")
+
+
+async def safe_delete_message(msg: Optional[Message]) -> None:
+    if not msg:
+        return
+    try:
+        await msg.delete()
+    except Exception:
+        pass
+
+
+def is_valid_api_key(key: str) -> bool:
+    return bool(API_KEY_REGEX.match((key or "").strip()))
+
+
+def compress_image_bytes(raw_bytes: bytes) -> bytes:
+    with Image.open(io.BytesIO(raw_bytes)) as img:
+        img = img.convert("RGB")
+        img.thumbnail((800, 800))
+        for quality in (70, 55, 42):
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG", quality=quality, optimize=True)
+            data = buf.getvalue()
+            if len(data) <= 55 * 1024 or quality == 42:
+                return data
+        return raw_bytes
 
 
 def load_repo_photo_bytes() -> Optional[bytes]:
@@ -99,9 +209,20 @@ def load_repo_photo_bytes() -> Optional[bytes]:
     for path in candidates:
         if path and os.path.isfile(path):
             with open(path, "rb") as f:
-                data = f.read()
-                if data:
-                    return data
+                raw = f.read()
+            if not raw:
+                continue
+            try:
+                compressed = compress_image_bytes(raw)
+                logger.info(
+                    "Loaded photo.jpg (%d KB -> %.1f KB)",
+                    len(raw) // 1024,
+                    len(compressed) / 1024,
+                )
+                return compressed
+            except Exception as e:
+                logger.warning("Photo compression fallback: %s", e)
+                return raw
     return None
 
 
@@ -321,7 +442,7 @@ async def get_all_wins() -> List[Dict[str, Any]]:
 
 
 # ==============================================================================
-# SOLVER LOGIC (FROM goldrun.py) + GOLDROP REGISTRATION FLOW
+# SOLVER & REGISTRATION FLOW
 # ==============================================================================
 def next_pincode() -> str:
     return str(next(_pincode_iter))
@@ -379,43 +500,15 @@ def _extract_token(data: Any) -> Optional[str]:
     return None
 
 
-def solve_turnstile_solver_logic(
+def solve_turnstile_xsolve(
     api_key: str,
     sitekey: str = DEFAULT_TURNSTILE_SITEKEY,
     page_url: str = f"{BASE_URL}/register",
     timeout: int = 90,
 ) -> Tuple[Optional[str], str]:
-    """
-    goldrun.py solver logic adapted for XSolve / SolveGate keys:
-    - sk_live_ / sk_test_ keys hit SolveGate API
-    - Other keys hit XSolve API
-    """
     key = (api_key or "").strip()
-    if not key:
-        return None, "API Key set nahi hai."
-
-    if key.startswith(("sk_live_", "sk_test_")):
-        if key.startswith("sk_test_"):
-            return None, "Sandbox (sk_test_) key real gate solve nahi kar sakti."
-        try:
-            r = requests.post(
-                SOLVEGATE_API_URL,
-                json={"gate": "turnstile", "sitekey": sitekey, "url": page_url},
-                headers={
-                    "Authorization": f"Bearer {key}",
-                    "Content-Type": "application/json",
-                },
-                timeout=timeout,
-            )
-            if r.status_code != 200:
-                return None, f"SolveGate HTTP {r.status_code}"
-            data = r.json() if r.content else {}
-            tok = _extract_token(data)
-            if str(data.get("status", "")).lower() in ("solved", "success", "ready") and tok:
-                return tok, "OK"
-            return None, str(data.get("error") or data.get("message") or "SolveGate failed")
-        except Exception as e:
-            return None, f"SolveGate error: {e}"
+    if not is_valid_api_key(key):
+        return None, "Invalid 32-char hex API key."
 
     headers = {
         "X-Api-Key": key,
@@ -467,13 +560,18 @@ def solve_turnstile_solver_logic(
                             return None, str(pdata.get("error") or pdata.get("message") or "XSolve failed")
                 except Exception:
                     continue
-        return None, "Solver timeout"
+        return None, "XSolve timeout"
 
     err = data.get("message") or data.get("error") or f"HTTP {r.status_code}"
-    return None, f"Solver error: {err}"
+    return None, f"XSolve error: {err}"
 
 
-def start_registration_sync(xsolve_key: str, name: str, mobile: str) -> Dict[str, Any]:
+def start_registration_sync(
+    xsolve_key: str,
+    name: str,
+    mobile: str,
+    on_step: Optional[Callable[[str], None]] = None,
+) -> Dict[str, Any]:
     if not REPO_PHOTO_BYTES:
         return {
             "ok": False,
@@ -481,7 +579,18 @@ def start_registration_sync(xsolve_key: str, name: str, mobile: str) -> Dict[str
             "message": "Server par photo.jpg missing hai! GitHub repo mein photo.jpg add karein.",
         }
 
+    proxy_url = pick_next_proxy()
+    proxies = proxy_dict_for(proxy_url)
+
+    def notify(step_text: str) -> None:
+        if on_step:
+            on_step(step_text)
+
+    notify(f"IP & Session ready ({mask_proxy(proxy_url)})")
+
     sess = requests.Session()
+    if proxies:
+        sess.proxies.update(proxies)
     sess.cookies.set("gold-drop-id", MASTER_KEY, domain="golddropgolddhamaka.com")
 
     try:
@@ -496,6 +605,7 @@ def start_registration_sync(xsolve_key: str, name: str, mobile: str) -> Dict[str
         )
         r1.raise_for_status()
         ip_info = r1.json()
+        detected_ip = str(ip_info.get("query") or "")
 
         r2 = sess.post(
             f"{BASE_URL}/api/users",
@@ -517,7 +627,8 @@ def start_registration_sync(xsolve_key: str, name: str, mobile: str) -> Dict[str
         r3.raise_for_status()
         decode_response(r3.json())
 
-        captcha_token, cap_err = solve_turnstile_solver_logic(
+        notify("Solving captcha with XSolve...")
+        captcha_token, cap_err = solve_turnstile_xsolve(
             api_key=xsolve_key,
             sitekey=DEFAULT_TURNSTILE_SITEKEY,
             page_url=f"{BASE_URL}/register",
@@ -529,6 +640,7 @@ def start_registration_sync(xsolve_key: str, name: str, mobile: str) -> Dict[str
                 "message": f"Captcha Solve Failed: {cap_err}",
             }
 
+        notify("Submitting registration & sending OTP...")
         email = random_email(name)
         pincode = next_pincode()
 
@@ -578,6 +690,7 @@ def start_registration_sync(xsolve_key: str, name: str, mobile: str) -> Dict[str
         )
 
         if status_code == 200:
+            notify("OTP Sent!")
             return {
                 "ok": True,
                 "limit_reached": False,
@@ -585,6 +698,8 @@ def start_registration_sync(xsolve_key: str, name: str, mobile: str) -> Dict[str
                 "user_key": user_key,
                 "data_key": data_key,
                 "cookies": sess.cookies.get_dict(),
+                "proxy_url": proxy_url,
+                "detected_ip": detected_ip,
                 "email": email,
                 "pincode": pincode,
                 "name": name,
@@ -614,8 +729,12 @@ def verify_otp_sync(
     data_key: str,
     cookies: Dict[str, str],
     otp: str,
+    proxy_url: Optional[str] = None,
 ) -> Dict[str, Any]:
     sess = requests.Session()
+    proxies = proxy_dict_for(proxy_url)
+    if proxies:
+        sess.proxies.update(proxies)
     for k, v in cookies.items():
         sess.cookies.set(k, v, domain="golddropgolddhamaka.com")
 
@@ -733,11 +852,14 @@ async def cmd_start(message: Message, state: FSMContext, bot: Bot) -> None:
     existing = await get_user(uid)
     user = await upsert_user(uid, uname, fname)
 
+    proxy_summary = f"Residential Rotating IN ({len(PROXY_POOL)} pool)" if PROXY_POOL else "Direct"
+
     if is_admin(uid):
         await message.answer(
             f"👑 <b>Welcome Admin ({fname})!</b>\n\n"
             f"• Saved Name: <b>{user.get('saved_name') or 'Not Set'}</b>\n"
-            f"• Solver Key: <code>{mask_key(user.get('xsolve_key', ''))}</code>\n"
+            f"• XSolve Key: <code>{mask_key(user.get('xsolve_key', ''))}</code>\n"
+            f"• Proxy Mode: <b>{proxy_summary}</b>\n"
             f"• Photo (<code>photo.jpg</code>): {'✅ Ready' if REPO_PHOTO_BYTES else '❌ Missing'}\n\n"
             "Neeche ke buttons se Claim Reward, Add Key ya Admin Panel kholein:",
             reply_markup=get_main_keyboard(uid),
@@ -749,7 +871,7 @@ async def cmd_start(message: Message, state: FSMContext, bot: Bot) -> None:
         await message.answer(
             f"👋 <b>Welcome {fname}!</b>\n\n"
             f"• Saved Name: <b>{user.get('saved_name') or 'Not Set (👤 Set Name dabayein)'}</b>\n"
-            f"• Solver Key: <code>{mask_key(user.get('xsolve_key', ''))}</code>\n\n"
+            f"• XSolve Key: <code>{mask_key(user.get('xsolve_key', ''))}</code>\n\n"
             "Start karne ke liye pehle <b>👤 Set Name</b> aur <b>🔑 Add Key</b> set karein, phir <b>🎁 Claim Reward</b> dabayein.",
             reply_markup=get_main_keyboard(uid),
         )
@@ -795,7 +917,7 @@ async def cb_admin_auth(callback: CallbackQuery, bot: Bot) -> None:
             await bot.send_message(
                 target_uid,
                 "✅ <b>Aapka Access Approve Ho Gaya Hai!</b>\n\n"
-                "Ab aap neeche ke buttons se apna <b>Name</b> aur <b>Solver API Key</b> set karke <b>🎁 Claim Reward</b> chala sakte hain.",
+                "Ab aap neeche ke buttons se apna <b>Name</b> aur <b>XSolve API Key</b> set karke <b>🎁 Claim Reward</b> chala sakte hain.",
                 reply_markup=get_main_keyboard(target_uid),
             )
         except Exception:
@@ -818,28 +940,41 @@ async def btn_set_name(message: Message, state: FSMContext) -> None:
     user = await check_approved(message)
     if not user:
         return
-    await state.set_state(BotStates.waiting_name)
-    cur = user.get("saved_name") or "None"
-    await message.answer(
-        f"👤 <b>Apna Name Bhejein</b> (Current: <code>{cur}</code>)\n"
-        "Yeh naam ek baar save ho jayega aur har registration mein use hoga:"
+    prompt = await message.answer(
+        f"👤 <b>Apna Name Bhejein</b> (Current: <code>{user.get('saved_name') or 'None'}</code>)\n"
+        "Naam bhejte hi yeh save ho jayega:"
     )
+    await state.set_state(BotStates.waiting_name)
+    await state.update_data(prompt_chat_id=prompt.chat.id, prompt_msg_id=prompt.message_id)
+    await safe_delete_message(message)
 
 
 @router.message(BotStates.waiting_name)
-async def handle_save_name(message: Message, state: FSMContext) -> None:
+async def handle_save_name(message: Message, state: FSMContext, bot: Bot) -> None:
     user = await check_approved(message)
     if not user:
         return
     name = (message.text or "").strip()
+    data = await state.get_data()
+    p_chat = data.get("prompt_chat_id")
+    p_mid = data.get("prompt_msg_id")
+
     if len(name) < 2 or name.startswith("/"):
         await message.answer("⚠️ Sahi naam likhein (kam se kam 2 letters):")
         return
+
     await set_user_name(message.from_user.id, name)
     await state.clear()
+    await safe_delete_message(message)
+    if p_chat and p_mid:
+        try:
+            await bot.delete_message(p_chat, p_mid)
+        except Exception:
+            pass
+
     await message.answer(
         f"✅ <b>Name Saved:</b> <code>{name}</code>\n"
-        "Ab agar Key set nahi hai to <b>🔑 Add Key</b> dabayein, warna seedha <b>🎁 Claim Reward</b> karein.",
+        "Ab <b>🎁 Claim Reward</b> dabakar number daalein.",
         reply_markup=get_main_keyboard(message.from_user.id),
     )
 
@@ -849,27 +984,44 @@ async def btn_add_key(message: Message, state: FSMContext) -> None:
     user = await check_approved(message)
     if not user:
         return
-    await state.set_state(BotStates.waiting_key)
-    cur = mask_key(user.get("xsolve_key", ""))
-    await message.answer(
-        f"🔑 <b>Apni Solver API Key Bhejein</b> (Current: <code>{cur}</code>)\n"
-        "XSolve ya SolveGate key save hogi:"
+    prompt = await message.answer(
+        f"🔑 <b>Apni 32-Character XSolve API Key Bhejein</b> (Current: <code>{mask_key(user.get('xsolve_key', ''))}</code>)\n"
+        "Example: <code>ad3df09251b30eed5d95cf1033fff430</code>"
     )
+    await state.set_state(BotStates.waiting_key)
+    await state.update_data(prompt_chat_id=prompt.chat.id, prompt_msg_id=prompt.message_id)
+    await safe_delete_message(message)
 
 
 @router.message(BotStates.waiting_key)
-async def handle_save_key(message: Message, state: FSMContext) -> None:
+async def handle_save_key(message: Message, state: FSMContext, bot: Bot) -> None:
     user = await check_approved(message)
     if not user:
         return
     api_key = (message.text or "").strip()
-    if len(api_key) < 8 or api_key.startswith("/"):
-        await message.answer("⚠️ Valid API Key bhejein:")
+    data = await state.get_data()
+    p_chat = data.get("prompt_chat_id")
+    p_mid = data.get("prompt_msg_id")
+
+    if not is_valid_api_key(api_key):
+        await message.answer(
+            "❌ <b>Invalid API Key Format!</b>\n"
+            "Key exact <b>32 hex characters</b> (a-f, 0-9) ki honi chahiye.\n"
+            "Example: <code>ad3df09251b30eed5d95cf1033fff430</code>"
+        )
         return
+
     await set_user_key(message.from_user.id, api_key)
     await state.clear()
+    await safe_delete_message(message)
+    if p_chat and p_mid:
+        try:
+            await bot.delete_message(p_chat, p_mid)
+        except Exception:
+            pass
+
     await message.answer(
-        f"✅ <b>API Key Saved:</b> <code>{mask_key(api_key)}</code>\n"
+        f"✅ <b>XSolve API Key Saved:</b> <code>{mask_key(api_key)}</code>\n"
         "Ab <b>🎁 Claim Reward</b> dabakar number daalein.",
         reply_markup=get_main_keyboard(message.from_user.id),
     )
@@ -883,7 +1035,7 @@ async def btn_my_stats(message: Message) -> None:
     await message.answer(
         f"📊 <b>Aapke Stats</b>\n\n"
         f"• Saved Name: <b>{user.get('saved_name') or 'Not Set'}</b>\n"
-        f"• Solver Key: <code>{mask_key(user.get('xsolve_key', ''))}</code>\n"
+        f"• XSolve Key: <code>{mask_key(user.get('xsolve_key', ''))}</code>\n"
         f"• Numbers Verified: <b>{user.get('verified_count', 0)}</b>\n"
         f"• Total Wins: <b>{user.get('win_count', 0)}</b>",
         reply_markup=get_main_keyboard(message.from_user.id),
@@ -897,25 +1049,34 @@ async def btn_claim_reward(message: Message, state: FSMContext) -> None:
         return
 
     if not user.get("saved_name"):
+        prompt = await message.answer("👤 Pehle apna <b>Name</b> set karein:\nApna Full Name bhejein:")
         await state.set_state(BotStates.waiting_name)
-        await message.answer("👤 Pehle apna <b>Name</b> set karein:\nApna Full Name bhejein:")
+        await state.update_data(prompt_chat_id=prompt.chat.id, prompt_msg_id=prompt.message_id)
+        await safe_delete_message(message)
         return
 
-    if not user.get("xsolve_key"):
+    if not is_valid_api_key(user.get("xsolve_key", "")):
+        prompt = await message.answer(
+            "🔑 Pehle apni valid <b>32-character XSolve API Key</b> add karein:\n"
+            "Example: <code>ad3df09251b30eed5d95cf1033fff430</code>"
+        )
         await state.set_state(BotStates.waiting_key)
-        await message.answer("🔑 Pehle apni <b>Solver API Key</b> add karein:")
+        await state.update_data(prompt_chat_id=prompt.chat.id, prompt_msg_id=prompt.message_id)
+        await safe_delete_message(message)
         return
 
-    await state.set_state(BotStates.waiting_mobile)
-    await message.answer(
+    prompt = await message.answer(
         f"📱 <b>10-Digit Mobile Number Bhejein</b>\n"
         f"• Name: <b>{user['saved_name']}</b>\n"
-        f"• Key: <code>{mask_key(user['xsolve_key'])}</code>"
+        f"• XSolve Key: <code>{mask_key(user['xsolve_key'])}</code>"
     )
+    await state.set_state(BotStates.waiting_mobile)
+    await state.update_data(prompt_chat_id=prompt.chat.id, prompt_msg_id=prompt.message_id)
+    await safe_delete_message(message)
 
 
 @router.message(BotStates.waiting_mobile)
-async def handle_mobile_input(message: Message, state: FSMContext) -> None:
+async def handle_mobile_input(message: Message, state: FSMContext, bot: Bot) -> None:
     user = await check_approved(message)
     if not user:
         return
@@ -930,27 +1091,74 @@ async def handle_mobile_input(message: Message, state: FSMContext) -> None:
         await message.answer("⚠️ Invalid number! Sahi <b>10-digit mobile number</b> bhejein:")
         return
 
+    data = await state.get_data()
+    p_chat = data.get("prompt_chat_id")
+    p_mid = data.get("prompt_msg_id")
+
+    await safe_delete_message(message)
+    if p_chat and p_mid:
+        try:
+            await bot.delete_message(p_chat, p_mid)
+        except Exception:
+            pass
+
     status_msg = await message.answer(
-        "⏳ <b>Processing...</b>\n"
-        "• IP & Session create ho raha hai\n"
-        "• Captcha solve ho raha hai\n"
-        "• Registration & OTP bheja ja raha hai..."
+        f"⏳ <b>Live Status — <code>{mobile}</code></b>\n"
+        "• IP & Session ready..."
     )
 
-    res = await asyncio.to_thread(
-        start_registration_sync,
-        user["xsolve_key"],
-        user["saved_name"],
-        mobile,
+    loop = asyncio.get_running_loop()
+    step_queue: asyncio.Queue[str] = asyncio.Queue()
+
+    def on_step(step_line: str) -> None:
+        loop.call_soon_threadsafe(step_queue.put_nowait, step_line)
+
+    completed_steps: List[str] = []
+
+    async def pump_steps() -> None:
+        while True:
+            line = await step_queue.get()
+            if not completed_steps or completed_steps[-1] != line:
+                completed_steps.append(line)
+            body = "\n".join(f"• {s}" for s in completed_steps)
+            try:
+                await status_msg.edit_text(
+                    f"⏳ <b>Live Status — <code>{mobile}</code></b>\n{body}"
+                )
+            except Exception:
+                pass
+
+    reg_task = asyncio.create_task(
+        asyncio.to_thread(
+            start_registration_sync,
+            user["xsolve_key"],
+            user["saved_name"],
+            mobile,
+            on_step,
+        )
     )
+    pump_task = asyncio.create_task(pump_steps())
+
+    try:
+        res = await reg_task
+    finally:
+        pump_task.cancel()
+        await asyncio.gather(pump_task, return_exceptions=True)
+
+    while not step_queue.empty():
+        extra = step_queue.get_nowait()
+        if not completed_steps or completed_steps[-1] != extra:
+            completed_steps.append(extra)
 
     if not res.get("ok"):
         err_msg = res.get("message", "Registration failed")
         await state.set_state(BotStates.waiting_mobile)
         prefix = "🚫 <b>Number Limit Reached!</b>" if res.get("limit_reached") else "❌ <b>Registration Failed</b>"
+        steps_block = "\n".join(f"• {s}" for s in completed_steps)
         await status_msg.edit_text(
             f"{prefix}\n"
             f"• Number: <code>{mobile}</code>\n"
+            f"{steps_block}\n"
             f"• Reason: <code>{err_msg}</code>\n\n"
             "👉 <b>Naya 10-digit mobile number bhejein:</b>"
         )
@@ -961,21 +1169,58 @@ async def handle_mobile_input(message: Message, state: FSMContext) -> None:
             "user_key": res["user_key"],
             "data_key": res["data_key"],
             "cookies": res["cookies"],
+            "proxy_url": res.get("proxy_url"),
             "mobile": mobile,
             "name": user["saved_name"],
             "email": res["email"],
             "pincode": res["pincode"],
-        }
+        },
+        otp_prompt_msg_id=status_msg.message_id,
     )
     await state.set_state(BotStates.waiting_otp)
 
+    ip_line = f"\n• IP: <code>{res['detected_ip']}</code>" if res.get("detected_ip") else ""
     await status_msg.edit_text(
-        f"✅ <b>OTP Sent Successfully!</b>\n"
+        f"✅ <b>OTP Sent!</b>\n"
         f"• Number: <code>{mobile}</code>\n"
         f"• Name: <b>{user['saved_name']}</b>\n"
-        f"• Pincode: <code>{res['pincode']}</code>\n\n"
-        "📩 <b>Ab SMS par aaya 6-digit OTP dalein:</b>"
+        f"• Pincode: <code>{res['pincode']}</code>{ip_line}\n"
+        f"• OTP Validity: <b>2 min</b>\n\n"
+        "📩 <b>SMS par aaya OTP dalein (next minute ke pehle 10s mein fire hoga):</b>"
     )
+
+
+async def wait_next_minute_first_10s_with_timer(wait_msg: Message, otp: str) -> None:
+    now = datetime.datetime.now()
+    next_minute = now.replace(second=0, microsecond=0) + datetime.timedelta(minutes=1)
+    target_sec = random.uniform(0.4, 8.5)
+    target_time = next_minute + datetime.timedelta(seconds=target_sec)
+    target_str = target_time.strftime("%H:%M:%S")
+
+    while True:
+        current = datetime.datetime.now()
+        remaining = (target_time - current).total_seconds()
+        if remaining <= 0:
+            break
+        rem_int = max(1, int(round(remaining)))
+        try:
+            await wait_msg.edit_text(
+                f"⏱️ <b>OTP Timer Armed (2m valid)</b>\n"
+                f"• OTP: <code>{otp}</code>\n"
+                f"• Target Window: <b>Next minute first 10s</b> (<code>{target_str}</code>)\n"
+                f"• <b>Firing in {rem_int}s...</b>"
+            )
+        except Exception:
+            pass
+        sleep_chunk = min(2.0, remaining)
+        await asyncio.sleep(max(0.05, sleep_chunk))
+
+    try:
+        await wait_msg.edit_text(
+            f"🚀 <b>Firing OTP Now ({target_str})...</b>"
+        )
+    except Exception:
+        pass
 
 
 @router.message(BotStates.waiting_otp)
@@ -991,12 +1236,22 @@ async def handle_otp_input(message: Message, state: FSMContext, bot: Bot) -> Non
 
     data = await state.get_data()
     reg_session = data.get("reg_session")
+    otp_prompt_mid = data.get("otp_prompt_msg_id")
+
+    await safe_delete_message(message)
+    if otp_prompt_mid:
+        try:
+            await bot.delete_message(message.chat.id, otp_prompt_mid)
+        except Exception:
+            pass
+
     if not reg_session:
         await state.clear()
         await message.answer("⚠️ Session expire ho gaya. <b>🎁 Claim Reward</b> se dubara try karein.")
         return
 
-    wait_msg = await message.answer("⏳ <b>OTP Verify ho raha hai...</b>")
+    wait_msg = await message.answer(f"⏱️ <b>OTP Timer Set</b> for <code>{otp}</code>...")
+    await wait_next_minute_first_10s_with_timer(wait_msg, otp)
 
     result = await asyncio.to_thread(
         verify_otp_sync,
@@ -1004,6 +1259,7 @@ async def handle_otp_input(message: Message, state: FSMContext, bot: Bot) -> Non
         reg_session["data_key"],
         reg_session["cookies"],
         otp,
+        reg_session.get("proxy_url"),
     )
 
     status_code = result.get("statusCode", 400)
@@ -1037,14 +1293,15 @@ async def handle_otp_input(message: Message, state: FSMContext, bot: Bot) -> Non
                 reward_code=reward,
                 raw_json=raw_str,
             )
-            await state.set_state(BotStates.waiting_mobile)
-            await wait_msg.edit_text(
+            next_prompt = await message.answer(
                 f"🎉 <b>CONGRATULATIONS — YOU WON!</b> 🎉\n\n"
                 f"• Number: <code>{reg_session['mobile']}</code>\n"
                 f"• Win Type: <b>{win_type}</b>\n"
                 f"• Reward Code: <code>{reward}</code>\n\n"
                 "👉 Agla <b>10-digit mobile number</b> bhejein:"
             )
+            await state.set_state(BotStates.waiting_mobile)
+            await state.update_data(prompt_chat_id=next_prompt.chat.id, prompt_msg_id=next_prompt.message_id)
 
             if ADMIN_ID != 0:
                 uname = (
@@ -1071,13 +1328,14 @@ async def handle_otp_input(message: Message, state: FSMContext, bot: Bot) -> Non
                 won=False,
                 raw_json=raw_str,
             )
-            await state.set_state(BotStates.waiting_mobile)
-            await wait_msg.edit_text(
+            next_prompt = await message.answer(
                 f"😔 <b>Better Luck Next Time!</b>\n\n"
                 f"• Number: <code>{reg_session['mobile']}</code> (Verified ✅)\n"
                 f"• Response: <code>{msg_text or 'No Reward Won'}</code>\n\n"
                 "👉 Agla <b>10-digit mobile number</b> bhejein:"
             )
+            await state.set_state(BotStates.waiting_mobile)
+            await state.update_data(prompt_chat_id=next_prompt.chat.id, prompt_msg_id=next_prompt.message_id)
     else:
         await state.set_state(BotStates.waiting_otp)
         await wait_msg.edit_text(
@@ -1101,7 +1359,8 @@ async def btn_admin_panel(message: Message) -> None:
         f"👑 <b>Admin Dashboard</b>\n\n"
         f"• Approved Users: <b>{approved_cnt}</b> | Pending: <b>{pending_cnt}</b>\n"
         f"• Total Verified Numbers: <b>{total_verified}</b>\n"
-        f"• Total Wins / Codes: <b>{len(wins)}</b>\n\n"
+        f"• Total Wins / Codes: <b>{len(wins)}</b>\n"
+        f"• Proxies Loaded: <b>{len(PROXY_POOL)}</b>\n\n"
         "Neeche se Users ki detail ya saare Win Codes dekhein:",
         reply_markup=get_admin_inline_kb(),
     )
@@ -1143,7 +1402,7 @@ async def cb_admin_panel(callback: CallbackQuery) -> None:
         lines = [f"🏆 <b>All Won Codes (Total: {len(wins)})</b>\n"]
         for w in wins[:35]:
             uname = f"@{w['username']}" if w["username"] else (w["first_name"] or str(w["user_id"]))
-            ts_str = datetime.fromtimestamp(w["created_at"]).strftime("%d-%m %H:%M")
+            ts_str = datetime.datetime.fromtimestamp(w["created_at"]).strftime("%d-%m %H:%M")
             lines.append(
                 f"• <code>{w['reward_code']}</code> ({w['win_type']}) — "
                 f"📱 <code>{w['mobile']}</code> by {uname} [{ts_str}]"
@@ -1160,7 +1419,7 @@ async def cb_admin_panel(callback: CallbackQuery) -> None:
         buf_lines = []
         for w in wins:
             uname = f"@{w['username']}" if w["username"] else str(w["user_id"])
-            ts_str = datetime.fromtimestamp(w["created_at"]).strftime("%Y-%m-%d %H:%M:%S")
+            ts_str = datetime.datetime.fromtimestamp(w["created_at"]).strftime("%Y-%m-%d %H:%M:%S")
             buf_lines.append(
                 f"{w['reward_code']} | {w['win_type']} | {w['mobile']} | {uname} ({w['user_id']}) | {ts_str}"
             )
@@ -1182,7 +1441,12 @@ async def main() -> None:
     dp = Dispatcher(storage=MemoryStorage())
     dp.include_router(router)
 
-    logger.info("GoldDrop Registration Bot started (Admin ID: %s)...", ADMIN_ID)
+    logger.info(
+        "GoldDrop Bot started | Admin: %s | Proxies: %d | Photo: %s",
+        ADMIN_ID,
+        len(PROXY_POOL),
+        "OK" if REPO_PHOTO_BYTES else "MISSING",
+    )
     await dp.start_polling(bot)
 
 
