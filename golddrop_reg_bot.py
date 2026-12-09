@@ -2,7 +2,6 @@ import asyncio
 import base64
 import hashlib
 import hmac
-import io
 import itertools
 import json
 import logging
@@ -33,17 +32,17 @@ from aiogram.types import (
 )
 
 # ==============================================================================
-# CONFIGURATION (SET BOT_TOKEN & ADMIN_ID IN ENV OR HERE)
+# CONFIGURATION (SET BOT_TOKEN & ADMIN_ID IN RAILWAY ENV OR HERE)
 # ==============================================================================
-BOT_TOKEN = os.getenv("BOT_TOKEN", "9161486220:AAEdWoc1knAUvYCytVAEdtMTSmsvdci0Q6E").strip()
-ADMIN_ID = int(os.getenv("ADMIN_ID", "1856777407").strip() or "1856777407")
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+ADMIN_ID = int(os.getenv("ADMIN_ID", "1856777407").strip() or "1856777407")[cite: 3]
 
 DEFAULT_DATA_DIR = "/data" if os.path.isdir("/data") else "./data"
 DATA_DIR = os.getenv("DATA_DIR", DEFAULT_DATA_DIR).strip() or DEFAULT_DATA_DIR
 os.makedirs(DATA_DIR, exist_ok=True)
-DB_PATH = os.getenv("DB_PATH", os.path.join(DATA_DIR, "golddrop_reg_bot.db")).strip()
+DB_PATH = os.getenv("DB_PATH", os.path.join(DATA_DIR, "golddrop_reg_bot.db")).strip()[cite: 3]
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))[cite: 3]
 DEFAULT_PHOTO_PATH = os.getenv("PHOTO_PATH", os.path.join(BASE_DIR, "photo.jpg")).strip()
 
 BASE_URL = "https://golddropgolddhamaka.com"
@@ -337,10 +336,6 @@ def next_pincode() -> str:
     return str(next(_pincode_iter))
 
 
-def random_name() -> str:
-    return f"{random.choice(FIRST_NAMES)} {random.choice(LAST_NAMES)}"
-
-
 def random_email(name: str) -> str:
     cleaned = re.sub(r"[^a-z0-9._]", "", name.lower().replace(" ", random.choice([".", "_", ""])))
     if not cleaned:
@@ -468,11 +463,7 @@ def solve_xsolve_sync(api_key: str, sitekey: str, page_url: str = BASE_URL + "/"
     return None, f"XSolve error: {err}"
 
 
-def start_registration_sync(
-    xsolve_key: str,
-    name: str,
-    mobile: str,
-) -> Dict[str, Any]:
+def start_registration_sync(xsolve_key: str, name: str, mobile: str) -> Dict[str, Any]:
     if not REPO_PHOTO_BYTES:
         return {
             "ok": False,
@@ -484,7 +475,6 @@ def start_registration_sync(
     sess.cookies.set("gold-drop-id", MASTER_KEY, domain="golddropgolddhamaka.com")
 
     try:
-        # Step 1: IP Info
         r1 = sess.get(
             f"https://pro.ip-api.com/json?key={IP_API_KEY}",
             headers={
@@ -497,7 +487,6 @@ def start_registration_sync(
         r1.raise_for_status()
         ip_info = r1.json()
 
-        # Step 2: Create User
         r2 = sess.post(
             f"{BASE_URL}/api/users",
             json={"masterKey": MASTER_KEY, "ipInfo": ip_info},
@@ -509,7 +498,6 @@ def start_registration_sync(
         user_key = str(d2["userKey"])
         data_key = d2["dataKey"]
 
-        # Step 3: Get Start
         r3 = sess.post(
             f"{BASE_URL}/api/users/get-start/{user_key}",
             headers={**HEADERS_BROWSER, "Content-Type": "application/json", "Content-Length": "0"},
@@ -517,9 +505,8 @@ def start_registration_sync(
             timeout=15,
         )
         r3.raise_for_status()
-        start_data = decode_response(r3.json())
+        decode_response(r3.json())
 
-        # Step 3.5: Solve Turnstile Captcha via User's XSolve Key
         sitekey = fetch_turnstile_sitekey_sync(sess)
         captcha_token, cap_err = solve_xsolve_sync(xsolve_key, sitekey, BASE_URL + "/")
         if not captcha_token:
@@ -529,7 +516,6 @@ def start_registration_sync(
                 "message": f"Captcha Solve Failed: {cap_err}",
             }
 
-        # Step 4: Register & Trigger OTP
         email = random_email(name)
         pincode = next_pincode()
 
@@ -589,7 +575,6 @@ def start_registration_sync(
                 "pincode": pincode,
                 "name": name,
                 "mobile": mobile,
-                "winner_count": start_data.get("winner_count", "—") if isinstance(start_data, dict) else "—",
             }
 
         return {
@@ -653,7 +638,6 @@ class BotStates(StatesGroup):
 
 
 def get_main_keyboard(user_id: int) -> ReplyKeyboardMarkup:
-    # 4-dot (2x2) main menu for users + extra Admin Panel row for Admin
     rows = [
         [
             KeyboardButton(text="🎁 Claim Reward"),
@@ -761,7 +745,6 @@ async def cmd_start(message: Message, state: FSMContext, bot: Bot) -> None:
         await message.answer("🚫 <b>Access Denied!</b> Admin ne aapka access reject kar diya hai.")
         return
 
-    # Pending user -> notify Admin once/on start
     await message.answer(
         "⏳ <b>Access Request Sent!</b>\nAdmin approval ka intezaar karein. Approve hote hi aapko notification mil jayega."
     )
@@ -780,7 +763,6 @@ async def cmd_start(message: Message, state: FSMContext, bot: Bot) -> None:
             logger.error("Failed to notify admin: %s", e)
 
 
-# --- ADMIN APPROVE / REJECT CALLBACKS ---
 @router.callback_query(F.data.startswith("auth:"))
 async def cb_admin_auth(callback: CallbackQuery, bot: Bot) -> None:
     if not is_admin(callback.from_user.id):
@@ -793,9 +775,7 @@ async def cb_admin_auth(callback: CallbackQuery, bot: Bot) -> None:
 
     if action == "approve":
         await set_user_status(target_uid, "approved")
-        await callback.message.edit_text(
-            callback.message.text + f"\n\n✅ <b>APPROVED by Admin</b>",
-        )
+        await callback.message.edit_text(callback.message.text + "\n\n✅ <b>APPROVED by Admin</b>")
         await callback.answer("User Approved!")
         try:
             await bot.send_message(
@@ -808,9 +788,7 @@ async def cb_admin_auth(callback: CallbackQuery, bot: Bot) -> None:
             pass
     elif action == "reject":
         await set_user_status(target_uid, "rejected")
-        await callback.message.edit_text(
-            callback.message.text + f"\n\n❌ <b>REJECTED by Admin</b>",
-        )
+        await callback.message.edit_text(callback.message.text + "\n\n❌ <b>REJECTED by Admin</b>")
         await callback.answer("User Rejected!")
         try:
             await bot.send_message(
@@ -821,7 +799,6 @@ async def cb_admin_auth(callback: CallbackQuery, bot: Bot) -> None:
             pass
 
 
-# --- SET NAME ---
 @router.message(F.text == "👤 Set Name")
 async def btn_set_name(message: Message, state: FSMContext) -> None:
     user = await check_approved(message)
@@ -853,7 +830,6 @@ async def handle_save_name(message: Message, state: FSMContext) -> None:
     )
 
 
-# --- ADD XSOLVE API KEY ---
 @router.message(F.text == "🔑 Add Key")
 async def btn_add_key(message: Message, state: FSMContext) -> None:
     user = await check_approved(message)
@@ -885,7 +861,6 @@ async def handle_save_key(message: Message, state: FSMContext) -> None:
     )
 
 
-# --- MY STATS ---
 @router.message(F.text == "📊 My Stats")
 async def btn_my_stats(message: Message) -> None:
     user = await check_approved(message)
@@ -901,7 +876,6 @@ async def btn_my_stats(message: Message) -> None:
     )
 
 
-# --- CLAIM REWARD FLOW ---
 @router.message(F.text == "🎁 Claim Reward")
 async def btn_claim_reward(message: Message, state: FSMContext) -> None:
     user = await check_approved(message)
@@ -962,21 +936,14 @@ async def handle_mobile_input(message: Message, state: FSMContext) -> None:
 
     if not res.get("ok"):
         err_msg = res.get("message", "Registration failed")
-        if res.get("limit_reached"):
-            await state.set_state(BotStates.waiting_mobile)
-            await status_msg.edit_text(
-                f"🚫 <b>Number Limit Reached!</b>\n"
-                f"• Number: <code>{mobile}</code>\n"
-                f"• Reason: <code>{err_msg}</code>\n\n"
-                "👉 <b>Naya 10-digit mobile number bhejein:</b>"
-            )
-        else:
-            await state.set_state(BotStates.waiting_mobile)
-            await status_msg.edit_text(
-                f"❌ <b>Registration Failed</b>\n"
-                f"• Reason: <code>{err_msg}</code>\n\n"
-                "👉 Doosra <b>10-digit mobile number</b> bhejein ya key check karein:"
-            )
+        await state.set_state(BotStates.waiting_mobile)
+        prefix = "🚫 <b>Number Limit Reached!</b>" if res.get("limit_reached") else "❌ <b>Registration Failed</b>"
+        await status_msg.edit_text(
+            f"{prefix}\n"
+            f"• Number: <code>{mobile}</code>\n"
+            f"• Reason: <code>{err_msg}</code>\n\n"
+            "👉 <b>Naya 10-digit mobile number bhejein:</b>"
+        )
         return
 
     await state.update_data(
@@ -1031,12 +998,7 @@ async def handle_otp_input(message: Message, state: FSMContext, bot: Bot) -> Non
 
     status_code = result.get("statusCode", 400)
     raw_str = json.dumps(result, ensure_ascii=False)
-    msg_text = str(
-        result.get("message")
-        or result.get("error")
-        or result.get("raw_text")
-        or ""
-    )
+    msg_text = str(result.get("message") or result.get("error") or result.get("raw_text") or "")
 
     if status_code == 200:
         win_type = str(result.get("win_type") or result.get("winType") or "Standard")
@@ -1071,12 +1033,15 @@ async def handle_otp_input(message: Message, state: FSMContext, bot: Bot) -> Non
                 f"• Number: <code>{reg_session['mobile']}</code>\n"
                 f"• Win Type: <b>{win_type}</b>\n"
                 f"• Reward Code: <code>{reward}</code>\n\n"
-                "👉 Agla <b>10-digit mobile number</b> bhejein (ya menu button dabayein):"
+                "👉 Agla <b>10-digit mobile number</b> bhejein:"
             )
 
-            # Notify Admin on every Win
             if ADMIN_ID != 0:
-                uname = f"@{message.from_user.username}" if message.from_user.username else message.from_user.first_name
+                uname = (
+                    f"@{message.from_user.username}"
+                    if message.from_user.username
+                    else message.from_user.first_name
+                )
                 try:
                     await bot.send_message(
                         ADMIN_ID,
@@ -1108,11 +1073,10 @@ async def handle_otp_input(message: Message, state: FSMContext, bot: Bot) -> Non
         await wait_msg.edit_text(
             f"❌ <b>OTP Verification Failed</b>\n"
             f"• Reason: <code>{msg_text or 'Invalid OTP'}</code>\n\n"
-            "📩 Sahi <b>OTP</b> dubara dalein (ya <b>🎁 Claim Reward</b> dabakar naya number lein):"
+            "📩 Sahi <b>OTP</b> dubara dalein:"
         )
 
 
-# --- ADMIN PANEL ---
 @router.message(F.text == "👑 Admin Panel")
 async def btn_admin_panel(message: Message) -> None:
     if not is_admin(message.from_user.id):
@@ -1192,16 +1156,10 @@ async def cb_admin_panel(callback: CallbackQuery) -> None:
             )
         content = "\n".join(buf_lines).encode("utf-8")
         doc = BufferedInputFile(content, filename="golddrop_won_codes.txt")
-        await callback.message.answer_document(
-            doc,
-            caption=f"🏆 Total Won Codes: <b>{len(wins)}</b>",
-        )
+        await callback.message.answer_document(doc, caption=f"🏆 Total Won Codes: <b>{len(wins)}</b>")
         await callback.answer("Exported!")
 
 
-# ==============================================================================
-# ENTRYPOINT
-# ==============================================================================
 async def main() -> None:
     if not BOT_TOKEN:
         raise RuntimeError("BOT_TOKEN environment variable is missing!")
