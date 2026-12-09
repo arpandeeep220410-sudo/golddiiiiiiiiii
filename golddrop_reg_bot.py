@@ -42,7 +42,7 @@ except ImportError:
 # CONFIGURATION
 # ==============================================================================
 BOT_TOKEN = (
-    os.getenv("BOT_TOKEN") or "99161486220:AAH29ubkv1u4jxxZqzs7SSarZine2y15vFs"
+    os.getenv("BOT_TOKEN") or "9161486220:AAEfO7pvWep1YNzFzwp-pGU2SbOkQcVPHNE"
 ).strip()
 ADMIN_ID = int((os.getenv("ADMIN_ID") or "1856777407").strip())
 
