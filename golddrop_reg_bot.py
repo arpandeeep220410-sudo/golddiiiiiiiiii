@@ -4,14 +4,12 @@ import datetime
 import hashlib
 import hmac
 import io
-import itertools
 import json
 import logging
 import os
 import random
 import re
 import sqlite3
-import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -19,7 +17,7 @@ import requests
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-from aiogram.filters import CommandStart
+from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
@@ -32,13 +30,19 @@ from aiogram.types import (
     Message,
     ReplyKeyboardMarkup,
 )
-from PIL import Image
+
+try:
+    from PIL import Image
+    HAS_PIL = True
+except ImportError:
+    Image = None
+    HAS_PIL = False
 
 # ==============================================================================
 # CONFIGURATION
 # ==============================================================================
 BOT_TOKEN = (
-    os.getenv("BOT_TOKEN") or "9161486220:AAH29ubkv1u4jxxZqzs7SSarZine2y15vFs"
+    os.getenv("BOT_TOKEN") or "99161486220:AAH29ubkv1u4jxxZqzs7SSarZine2y15vFs"
 ).strip()
 ADMIN_ID = int((os.getenv("ADMIN_ID") or "1856777407").strip())
 
@@ -49,7 +53,6 @@ DB_PATH = (os.getenv("DB_PATH") or os.path.join(DATA_DIR, "golddrop_reg_bot.db")
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_PHOTO_PATH = (os.getenv("PHOTO_PATH") or os.path.join(BASE_DIR, "photo.jpg")).strip()
-CUSTOM_PROXY_FILE = (os.getenv("PROXY_FILE") or "").strip()
 
 BASE_URL = "https://golddropgolddhamaka.com"
 IP_API_KEY = (os.getenv("IP_API_KEY") or "W3uwTeHN4EN2hAd").strip()
@@ -63,91 +66,22 @@ XSOLVE_API_URL = (
     os.getenv("XSOLVE_API_URL") or "https://api.xsolve.me/task"
 ).strip()
 
-DEFAULT_ROTATING_PROXY = (
-    "http://res-in:pgw-4f8f01ae12a8367a146ae1ac0b284d4602ff4d6a716aaefa@gw.proxyrise.com:443"
-)
-PROXY_LIST_RAW = (os.getenv("PROXY_LIST") or "").strip()
-PROXY_URL_RAW = (os.getenv("PROXY_URL") or "").strip()
+INITIAL_APPROVED_IDS = {
+    1856777407,
+}
 
+MENU_BUTTONS = {
+    "🎁 Claim Reward",
+    "🔑 Add Key",
+    "👤 Set Name",
+    "📊 My Stats",
+    "👑 Admin Panel",
+}
 
-def _parse_single_proxy(raw: str) -> str:
-    s = raw.strip()
-    if not s or s.startswith("#"):
-        return ""
-    if "://" in s:
-        return s
-    parts = s.split(":")
-    if len(parts) == 4:
-        host, port, user, pwd = [p.strip() for p in parts]
-        if host and port and user and pwd:
-            return f"http://{user}:{pwd}@{host}:{port}"
-    return f"http://{s}"
-
-
-def _load_proxy_file_lines() -> List[str]:
-    candidates = [
-        CUSTOM_PROXY_FILE,
-        os.path.join(BASE_DIR, "proxies.txt"),
-        os.path.join(os.getcwd(), "proxies.txt"),
-        os.path.join(DATA_DIR, "proxies.txt"),
-    ]
-    for path in candidates:
-        if path and os.path.isfile(path):
-            try:
-                with open(path, "r", encoding="utf-8", errors="ignore") as f:
-                    lines = [ln.strip() for ln in f.read().splitlines() if ln.strip()]
-                if lines:
-                    return lines
-            except Exception:
-                continue
-    return []
-
-
-def _build_proxy_pool() -> List[str]:
-    raw_items: List[str] = []
-    if PROXY_LIST_RAW:
-        raw_items.extend(re.split(r"[\n,]+", PROXY_LIST_RAW))
-    if PROXY_URL_RAW:
-        raw_items.append(PROXY_URL_RAW)
-    raw_items.extend(_load_proxy_file_lines())
-
-    pool: List[str] = []
-    for item in raw_items:
-        parsed = _parse_single_proxy(item)
-        if parsed and parsed not in pool:
-            pool.append(parsed)
-
-    if not pool:
-        pool.append(DEFAULT_ROTATING_PROXY)
-    return pool
-
-
-PROXY_POOL: List[str] = _build_proxy_pool()
-_proxy_iter = itertools.cycle(PROXY_POOL) if PROXY_POOL else None
-_proxy_lock = threading.Lock()
-
-
-def pick_next_proxy() -> Optional[str]:
-    if not _proxy_iter:
-        return None
-    with _proxy_lock:
-        return next(_proxy_iter)
-
-
-def proxy_dict_for(proxy_url: Optional[str]) -> Optional[Dict[str, str]]:
-    if not proxy_url:
-        return None
-    return {"http": proxy_url, "https": proxy_url}
-
-
-def mask_proxy(proxy_url: Optional[str]) -> str:
-    if not proxy_url:
-        return "Direct (Railway IP)"
-    return re.sub(r"://([^:@]+):([^@]+)@", r"://***:***@", proxy_url)
-
+MAX_TRIES_PER_NUMBER = 3
 
 PINCODES = ["500001", "509412", "501101", "505532"]
-_pincode_iter = itertools.cycle(PINCODES)
+_pin_idx = 0
 
 HEADERS_BROWSER = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36",
@@ -177,6 +111,9 @@ logger = logging.getLogger("golddrop_reg_bot")
 async def safe_delete_message(msg: Optional[Message]) -> None:
     if not msg:
         return
+    # Never delete main menu button presses (e.g., Claim Reward)
+    if (msg.text or "").strip() in MENU_BUTTONS:
+        return
     try:
         await msg.delete()
     except Exception:
@@ -188,6 +125,8 @@ def is_valid_api_key(key: str) -> bool:
 
 
 def compress_image_bytes(raw_bytes: bytes) -> bytes:
+    if not HAS_PIL or Image is None:
+        return raw_bytes
     with Image.open(io.BytesIO(raw_bytes)) as img:
         img = img.convert("RGB")
         img.thumbnail((800, 800))
@@ -277,6 +216,27 @@ def init_db() -> None:
         conn.close()
 
 
+async def seed_initial_approved_users() -> None:
+    now = int(time.time())
+    async with db_lock:
+        conn = get_conn()
+        try:
+            for uid in INITIAL_APPROVED_IDS:
+                conn.execute(
+                    """
+                    INSERT INTO users (user_id, username, first_name, status, created_at, updated_at)
+                    VALUES (?, '', '', 'approved', ?, ?)
+                    ON CONFLICT(user_id) DO UPDATE SET
+                        status = 'approved',
+                        updated_at = excluded.updated_at
+                    """,
+                    (uid, now, now),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+
+
 def is_admin(user_id: int) -> bool:
     return ADMIN_ID != 0 and user_id == ADMIN_ID
 
@@ -309,6 +269,30 @@ async def upsert_user(user_id: int, username: Optional[str], first_name: Optiona
             conn.commit()
             updated = conn.execute("SELECT * FROM users WHERE user_id = ?", (user_id,)).fetchone()
             return dict(updated)
+        finally:
+            conn.close()
+
+
+async def approve_user_by_id(target_uid: int) -> None:
+    now = int(time.time())
+    async with db_lock:
+        conn = get_conn()
+        try:
+            row = conn.execute("SELECT * FROM users WHERE user_id = ?", (target_uid,)).fetchone()
+            if row:
+                conn.execute(
+                    "UPDATE users SET status = 'approved', updated_at = ? WHERE user_id = ?",
+                    (now, target_uid),
+                )
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO users (user_id, username, first_name, status, created_at, updated_at)
+                    VALUES (?, '', '', 'approved', ?, ?)
+                    """,
+                    (target_uid, now, now),
+                )
+            conn.commit()
         finally:
             conn.close()
 
@@ -445,15 +429,40 @@ async def get_all_wins() -> List[Dict[str, Any]]:
 # SOLVER & REGISTRATION FLOW
 # ==============================================================================
 def next_pincode() -> str:
-    return str(next(_pincode_iter))
+    global _pin_idx
+    val = PINCODES[_pin_idx % len(PINCODES)]
+    _pin_idx += 1
+    return val
 
 
-def random_email(name: str) -> str:
-    cleaned = re.sub(r"[^a-z0-9._]", "", name.lower().replace(" ", random.choice([".", "_", ""])))
-    if not cleaned:
-        cleaned = "player"
-    suffix = random.choice([str(random.randint(1, 9999)), str(random.randint(10, 99)), ""])
-    return f"{cleaned}{suffix}@gmail.com"
+def unique_gmail_from_name(name: str, used_emails: Optional[List[str]] = None) -> str:
+    """
+    Generate unique Gmail combinations purely from the user's name
+    using Gmail dot-placement variations without appending numbers/extra words.
+    """
+    base = re.sub(r"[^a-z]", "", (name or "").lower())
+    if not base:
+        base = "player"
+
+    variants: List[str] = [base]
+    n = len(base)
+    if n >= 2:
+        # Generate clean single-dot and multi-dot placements inside the name
+        for mask in range(1, min(1 << (n - 1), 64)):
+            chars = [base[0]]
+            for i in range(n - 1):
+                if mask & (1 << i):
+                    chars.append(".")
+                chars.append(base[i + 1])
+            variants.append("".join(chars))
+
+    random.shuffle(variants)
+    used_set = {e.lower() for e in (used_emails or [])}
+    for v in variants:
+        candidate = f"{v}@gmail.com"
+        if candidate not in used_set:
+            return candidate
+    return f"{random.choice(variants)}@gmail.com"
 
 
 def decode_response(raw: Any) -> Any:
@@ -566,31 +575,33 @@ def solve_turnstile_xsolve(
     return None, f"XSolve error: {err}"
 
 
+def is_limit_message(text: str) -> bool:
+    low = (text or "").lower()
+    return any(
+        word in low
+        for word in ("limit", "already", "maximum", "exceed", "used", "registered", "exists")
+    )
+
+
 def start_registration_sync(
     xsolve_key: str,
     name: str,
     mobile: str,
-    on_step: Optional[Callable[[str], None]] = None,
+    used_emails: Optional[List[str]] = None,
+    on_status: Optional[Callable[[str], None]] = None,
 ) -> Dict[str, Any]:
     if not REPO_PHOTO_BYTES:
         return {
             "ok": False,
             "limit_reached": False,
-            "message": "Server par photo.jpg missing hai! GitHub repo mein photo.jpg add karein.",
+            "message": "photo.jpg missing",
         }
 
-    proxy_url = pick_next_proxy()
-    proxies = proxy_dict_for(proxy_url)
-
-    def notify(step_text: str) -> None:
-        if on_step:
-            on_step(step_text)
-
-    notify(f"IP & Session ready ({mask_proxy(proxy_url)})")
+    def set_line(line_text: str) -> None:
+        if on_status:
+            on_status(line_text)
 
     sess = requests.Session()
-    if proxies:
-        sess.proxies.update(proxies)
     sess.cookies.set("gold-drop-id", MASTER_KEY, domain="golddropgolddhamaka.com")
 
     try:
@@ -605,7 +616,6 @@ def start_registration_sync(
         )
         r1.raise_for_status()
         ip_info = r1.json()
-        detected_ip = str(ip_info.get("query") or "")
 
         r2 = sess.post(
             f"{BASE_URL}/api/users",
@@ -627,7 +637,7 @@ def start_registration_sync(
         r3.raise_for_status()
         decode_response(r3.json())
 
-        notify("Solving captcha with XSolve...")
+        set_line("Solving captcha with XSolve...")
         captcha_token, cap_err = solve_turnstile_xsolve(
             api_key=xsolve_key,
             sitekey=DEFAULT_TURNSTILE_SITEKEY,
@@ -637,11 +647,11 @@ def start_registration_sync(
             return {
                 "ok": False,
                 "limit_reached": False,
-                "message": f"Captcha Solve Failed: {cap_err}",
+                "message": f"Captcha failed: {cap_err}",
             }
 
-        notify("Submitting registration & sending OTP...")
-        email = random_email(name)
+        set_line("OTP sending...")
+        email = unique_gmail_from_name(name, used_emails)
         pincode = next_pincode()
 
         payload_obj = {
@@ -683,14 +693,9 @@ def start_registration_sync(
             else str(d4)
         )
 
-        msg_lower = str(msg).lower()
-        limit_hit = any(
-            word in msg_lower
-            for word in ("limit", "already", "maximum", "exceed", "used", "registered", "exists")
-        )
+        limit_hit = is_limit_message(str(msg))
 
         if status_code == 200:
-            notify("OTP Sent!")
             return {
                 "ok": True,
                 "limit_reached": False,
@@ -698,8 +703,6 @@ def start_registration_sync(
                 "user_key": user_key,
                 "data_key": data_key,
                 "cookies": sess.cookies.get_dict(),
-                "proxy_url": proxy_url,
-                "detected_ip": detected_ip,
                 "email": email,
                 "pincode": pincode,
                 "name": name,
@@ -715,13 +718,13 @@ def start_registration_sync(
     except requests.HTTPError as e:
         dec = decode_response(e.response) if e.response is not None else {}
         err_msg = dec.get("message") if isinstance(dec, dict) and dec.get("message") else str(e)
-        limit_hit = any(
-            word in str(err_msg).lower()
-            for word in ("limit", "already", "maximum", "exceed", "used", "registered", "exists")
-        )
-        return {"ok": False, "limit_reached": limit_hit, "message": str(err_msg)}
+        return {
+            "ok": False,
+            "limit_reached": is_limit_message(str(err_msg)),
+            "message": str(err_msg),
+        }
     except Exception as e:
-        return {"ok": False, "limit_reached": False, "message": f"Error: {e}"}
+        return {"ok": False, "limit_reached": False, "message": str(e)}
 
 
 def verify_otp_sync(
@@ -729,12 +732,8 @@ def verify_otp_sync(
     data_key: str,
     cookies: Dict[str, str],
     otp: str,
-    proxy_url: Optional[str] = None,
 ) -> Dict[str, Any]:
     sess = requests.Session()
-    proxies = proxy_dict_for(proxy_url)
-    if proxies:
-        sess.proxies.update(proxies)
     for k, v in cookies.items():
         sess.cookies.set(k, v, domain="golddropgolddhamaka.com")
 
@@ -768,6 +767,7 @@ class BotStates(StatesGroup):
     waiting_key = State()
     waiting_mobile = State()
     waiting_otp = State()
+    waiting_approve_id = State()
 
 
 def get_main_keyboard(user_id: int) -> ReplyKeyboardMarkup:
@@ -790,12 +790,28 @@ def get_admin_inline_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
+                InlineKeyboardButton(text="➕ Approve By ID", callback_data="adm:approve_id"),
                 InlineKeyboardButton(text="👥 Users & Stats", callback_data="adm:users"),
-                InlineKeyboardButton(text="🏆 All Win Codes", callback_data="adm:wins"),
             ],
             [
-                InlineKeyboardButton(text="📥 Download Wins (.txt)", callback_data="adm:export_wins"),
+                InlineKeyboardButton(text="🏆 All Win Codes", callback_data="adm:wins"),
+                InlineKeyboardButton(text="📥 Download (.txt)", callback_data="adm:export_wins"),
             ],
+        ]
+    )
+
+
+def retry_number_inline_kb(mobile: str, next_attempt: int) -> Optional[InlineKeyboardMarkup]:
+    if next_attempt > MAX_TRIES_PER_NUMBER:
+        return None
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=f"🔄 Retry ({next_attempt}/{MAX_TRIES_PER_NUMBER})",
+                    callback_data=f"retry_num:{mobile}:{next_attempt}",
+                )
+            ]
         ]
     )
 
@@ -832,14 +848,46 @@ async def check_approved(message: Message) -> Optional[Dict[str, Any]]:
         return user
     status = user.get("status", "pending")
     if status == "rejected":
-        await message.answer("🚫 <b>Access Rejected!</b>\nAdmin ne aapki request reject kar di hai.")
+        await message.answer("🚫 <b>Access Rejected!</b>")
         return None
     if status != "approved":
-        await message.answer(
-            "⏳ <b>Approval Pending</b>\nAapki request Admin ko bhej di gayi hai. Approve hone ke baad hi aap bot use kar payenge."
-        )
+        await message.answer("⏳ <b>Approval Pending</b>")
         return None
     return user
+
+
+async def show_admin_panel(message: Message) -> None:
+    users = await get_all_users_summary()
+    wins = await get_all_wins()
+    total_verified = sum(u["verified_count"] for u in users)
+    approved_cnt = sum(1 for u in users if u["status"] == "approved")
+    pending_cnt = sum(1 for u in users if u["status"] == "pending")
+
+    await message.answer(
+        f"👑 <b>Admin Dashboard</b>\n\n"
+        f"• Approved: <b>{approved_cnt}</b> | Pending: <b>{pending_cnt}</b>\n"
+        f"• Verified Numbers: <b>{total_verified}</b>\n"
+        f"• Total Wins: <b>{len(wins)}</b>",
+        reply_markup=get_admin_inline_kb(),
+    )
+
+
+@router.message(Command("cancel"))
+async def cmd_cancel(message: Message, state: FSMContext, bot: Bot) -> None:
+    data = await state.get_data()
+    for mid_key in ("prompt_msg_id", "otp_prompt_msg_id"):
+        mid = data.get(mid_key)
+        if mid:
+            try:
+                await bot.delete_message(message.chat.id, mid)
+            except Exception:
+                pass
+    await state.clear()
+    await safe_delete_message(message)
+    await message.answer(
+        "❌ <b>Process Cancelled</b>",
+        reply_markup=get_main_keyboard(message.from_user.id),
+    )
 
 
 @router.message(CommandStart())
@@ -852,16 +900,11 @@ async def cmd_start(message: Message, state: FSMContext, bot: Bot) -> None:
     existing = await get_user(uid)
     user = await upsert_user(uid, uname, fname)
 
-    proxy_summary = f"Residential Rotating IN ({len(PROXY_POOL)} pool)" if PROXY_POOL else "Direct"
-
     if is_admin(uid):
         await message.answer(
             f"👑 <b>Welcome Admin ({fname})!</b>\n\n"
-            f"• Saved Name: <b>{user.get('saved_name') or 'Not Set'}</b>\n"
-            f"• XSolve Key: <code>{mask_key(user.get('xsolve_key', ''))}</code>\n"
-            f"• Proxy Mode: <b>{proxy_summary}</b>\n"
-            f"• Photo (<code>photo.jpg</code>): {'✅ Ready' if REPO_PHOTO_BYTES else '❌ Missing'}\n\n"
-            "Neeche ke buttons se Claim Reward, Add Key ya Admin Panel kholein:",
+            f"• Name: <b>{user.get('saved_name') or 'Not Set'}</b>\n"
+            f"• XSolve Key: <code>{mask_key(user.get('xsolve_key', ''))}</code>",
             reply_markup=get_main_keyboard(uid),
         )
         return
@@ -870,28 +913,24 @@ async def cmd_start(message: Message, state: FSMContext, bot: Bot) -> None:
     if status == "approved":
         await message.answer(
             f"👋 <b>Welcome {fname}!</b>\n\n"
-            f"• Saved Name: <b>{user.get('saved_name') or 'Not Set (👤 Set Name dabayein)'}</b>\n"
-            f"• XSolve Key: <code>{mask_key(user.get('xsolve_key', ''))}</code>\n\n"
-            "Start karne ke liye pehle <b>👤 Set Name</b> aur <b>🔑 Add Key</b> set karein, phir <b>🎁 Claim Reward</b> dabayein.",
+            f"• Name: <b>{user.get('saved_name') or 'Not Set'}</b>\n"
+            f"• XSolve Key: <code>{mask_key(user.get('xsolve_key', ''))}</code>",
             reply_markup=get_main_keyboard(uid),
         )
         return
 
     if status == "rejected":
-        await message.answer("🚫 <b>Access Denied!</b> Admin ne aapka access reject kar diya hai.")
+        await message.answer("🚫 <b>Access Denied!</b>")
         return
 
-    await message.answer(
-        "⏳ <b>Access Request Sent!</b>\nAdmin approval ka intezaar karein. Approve hote hi aapko notification mil jayega."
-    )
+    await message.answer("⏳ <b>Access Request Sent!</b> Admin approval ka intezaar karein.")
     if ADMIN_ID != 0 and (not existing or existing.get("status") == "pending"):
         mention = f"@{uname}" if uname else fname
         try:
             await bot.send_message(
                 ADMIN_ID,
-                f"🔔 <b>New User Approval Request</b>\n\n"
-                f"• Name: <b>{fname}</b>\n"
-                f"• Username: {mention}\n"
+                f"🔔 <b>New User Request</b>\n"
+                f"• Name: <b>{fname}</b> ({mention})\n"
                 f"• User ID: <code>{uid}</code>",
                 reply_markup=approval_inline_kb(uid),
             )
@@ -910,60 +949,55 @@ async def cb_admin_auth(callback: CallbackQuery, bot: Bot) -> None:
     target_uid = int(parts[2])
 
     if action == "approve":
-        await set_user_status(target_uid, "approved")
-        await callback.message.edit_text(callback.message.text + "\n\n✅ <b>APPROVED by Admin</b>")
+        await approve_user_by_id(target_uid)
+        await callback.message.edit_text(callback.message.text + "\n\n✅ <b>APPROVED</b>")
         await callback.answer("User Approved!")
         try:
             await bot.send_message(
                 target_uid,
-                "✅ <b>Aapka Access Approve Ho Gaya Hai!</b>\n\n"
-                "Ab aap neeche ke buttons se apna <b>Name</b> aur <b>XSolve API Key</b> set karke <b>🎁 Claim Reward</b> chala sakte hain.",
+                "✅ <b>Aapka Access Approve Ho Gaya Hai!</b>",
                 reply_markup=get_main_keyboard(target_uid),
             )
         except Exception:
             pass
     elif action == "reject":
         await set_user_status(target_uid, "rejected")
-        await callback.message.edit_text(callback.message.text + "\n\n❌ <b>REJECTED by Admin</b>")
+        await callback.message.edit_text(callback.message.text + "\n\n❌ <b>REJECTED</b>")
         await callback.answer("User Rejected!")
-        try:
-            await bot.send_message(
-                target_uid,
-                "❌ <b>Aapki Access Request Reject Kar Di Gayi Hai.</b>",
-            )
-        except Exception:
-            pass
 
 
 @router.message(F.text == "👤 Set Name")
 async def btn_set_name(message: Message, state: FSMContext) -> None:
+    await state.clear()
     user = await check_approved(message)
     if not user:
         return
     prompt = await message.answer(
         f"👤 <b>Apna Name Bhejein</b> (Current: <code>{user.get('saved_name') or 'None'}</code>)\n"
-        "Naam bhejte hi yeh save ho jayega:"
+        "Cancel karne ke liye /cancel dabayein"
     )
     await state.set_state(BotStates.waiting_name)
     await state.update_data(prompt_chat_id=prompt.chat.id, prompt_msg_id=prompt.message_id)
-    await safe_delete_message(message)
 
 
 @router.message(BotStates.waiting_name)
 async def handle_save_name(message: Message, state: FSMContext, bot: Bot) -> None:
+    txt = (message.text or "").strip()
+    if txt in MENU_BUTTONS or txt.startswith("/"):
+        await state.clear()
+        return
     user = await check_approved(message)
     if not user:
         return
-    name = (message.text or "").strip()
     data = await state.get_data()
     p_chat = data.get("prompt_chat_id")
     p_mid = data.get("prompt_msg_id")
 
-    if len(name) < 2 or name.startswith("/"):
-        await message.answer("⚠️ Sahi naam likhein (kam se kam 2 letters):")
+    if len(txt) < 2:
+        await message.answer("⚠️ Sahi naam likhein (ya /cancel):")
         return
 
-    await set_user_name(message.from_user.id, name)
+    await set_user_name(message.from_user.id, txt)
     await state.clear()
     await safe_delete_message(message)
     if p_chat and p_mid:
@@ -973,32 +1007,35 @@ async def handle_save_name(message: Message, state: FSMContext, bot: Bot) -> Non
             pass
 
     await message.answer(
-        f"✅ <b>Name Saved:</b> <code>{name}</code>\n"
-        "Ab <b>🎁 Claim Reward</b> dabakar number daalein.",
+        f"✅ <b>Name Saved:</b> <code>{txt}</code>",
         reply_markup=get_main_keyboard(message.from_user.id),
     )
 
 
 @router.message(F.text == "🔑 Add Key")
 async def btn_add_key(message: Message, state: FSMContext) -> None:
+    await state.clear()
     user = await check_approved(message)
     if not user:
         return
     prompt = await message.answer(
-        f"🔑 <b>Apni 32-Character XSolve API Key Bhejein</b> (Current: <code>{mask_key(user.get('xsolve_key', ''))}</code>)\n"
-        "Example: <code>ad3df09251b30eed5d95cf1033fff430</code>"
+        f"🔑 <b>32-Char XSolve API Key Bhejein</b> (Current: <code>{mask_key(user.get('xsolve_key', ''))}</code>)\n"
+        "Example: <code>ad3df09251b30eed5d95cf1033fff430</code>\n"
+        "Cancel karne ke liye /cancel dabayein"
     )
     await state.set_state(BotStates.waiting_key)
     await state.update_data(prompt_chat_id=prompt.chat.id, prompt_msg_id=prompt.message_id)
-    await safe_delete_message(message)
 
 
 @router.message(BotStates.waiting_key)
 async def handle_save_key(message: Message, state: FSMContext, bot: Bot) -> None:
+    api_key = (message.text or "").strip()
+    if api_key in MENU_BUTTONS or api_key.startswith("/"):
+        await state.clear()
+        return
     user = await check_approved(message)
     if not user:
         return
-    api_key = (message.text or "").strip()
     data = await state.get_data()
     p_chat = data.get("prompt_chat_id")
     p_mid = data.get("prompt_msg_id")
@@ -1006,8 +1043,8 @@ async def handle_save_key(message: Message, state: FSMContext, bot: Bot) -> None
     if not is_valid_api_key(api_key):
         await message.answer(
             "❌ <b>Invalid API Key Format!</b>\n"
-            "Key exact <b>32 hex characters</b> (a-f, 0-9) ki honi chahiye.\n"
-            "Example: <code>ad3df09251b30eed5d95cf1033fff430</code>"
+            "Exact <b>32 hex characters</b> chahiye. Example: <code>ad3df09251b30eed5d95cf1033fff430</code>\n"
+            "Cancel karne ke liye /cancel dabayein"
         )
         return
 
@@ -1021,74 +1058,177 @@ async def handle_save_key(message: Message, state: FSMContext, bot: Bot) -> None
             pass
 
     await message.answer(
-        f"✅ <b>XSolve API Key Saved:</b> <code>{mask_key(api_key)}</code>\n"
-        "Ab <b>🎁 Claim Reward</b> dabakar number daalein.",
+        f"✅ <b>XSolve API Key Saved:</b> <code>{mask_key(api_key)}</code>",
         reply_markup=get_main_keyboard(message.from_user.id),
     )
 
 
 @router.message(F.text == "📊 My Stats")
-async def btn_my_stats(message: Message) -> None:
+async def btn_my_stats(message: Message, state: FSMContext) -> None:
+    await state.clear()
     user = await check_approved(message)
     if not user:
         return
     await message.answer(
         f"📊 <b>Aapke Stats</b>\n\n"
-        f"• Saved Name: <b>{user.get('saved_name') or 'Not Set'}</b>\n"
+        f"• Name: <b>{user.get('saved_name') or 'Not Set'}</b>\n"
         f"• XSolve Key: <code>{mask_key(user.get('xsolve_key', ''))}</code>\n"
-        f"• Numbers Verified: <b>{user.get('verified_count', 0)}</b>\n"
-        f"• Total Wins: <b>{user.get('win_count', 0)}</b>",
+        f"• Verified: <b>{user.get('verified_count', 0)}</b>\n"
+        f"• Wins: <b>{user.get('win_count', 0)}</b>",
         reply_markup=get_main_keyboard(message.from_user.id),
+    )
+
+
+async def run_number_registration(
+    bot: Bot,
+    chat_id: int,
+    user_id: int,
+    xsolve_key: str,
+    saved_name: str,
+    mobile: str,
+    state: FSMContext,
+    attempt: int = 1,
+) -> None:
+    state_data = await state.get_data()
+    used_emails_map: Dict[str, List[str]] = dict(state_data.get("used_emails_map") or {})
+    used_for_num = list(used_emails_map.get(mobile, []))
+
+    status_msg = await bot.send_message(
+        chat_id,
+        f"<code>{mobile}</code> ({attempt}/{MAX_TRIES_PER_NUMBER}) — Starting...\n/cancel",
+    )
+
+    loop = asyncio.get_running_loop()
+    line_queue: asyncio.Queue[str] = asyncio.Queue()
+
+    def on_status(line_text: str) -> None:
+        loop.call_soon_threadsafe(line_queue.put_nowait, line_text)
+
+    async def pump_single_line() -> None:
+        while True:
+            current_line = await line_queue.get()
+            try:
+                await status_msg.edit_text(
+                    f"<code>{mobile}</code> ({attempt}/{MAX_TRIES_PER_NUMBER}) — {current_line}\n/cancel"
+                )
+            except Exception:
+                pass
+
+    reg_task = asyncio.create_task(
+        asyncio.to_thread(
+            start_registration_sync,
+            xsolve_key,
+            saved_name,
+            mobile,
+            used_for_num,
+            on_status,
+        )
+    )
+    pump_task = asyncio.create_task(pump_single_line())
+
+    try:
+        res = await reg_task
+    finally:
+        pump_task.cancel()
+        await asyncio.gather(pump_task, return_exceptions=True)
+
+    while not line_queue.empty():
+        line_queue.get_nowait()
+
+    if not res.get("ok"):
+        err_msg = str(res.get("message") or "Failed")
+        if res.get("limit_reached") or attempt >= MAX_TRIES_PER_NUMBER:
+            # NEVER show retry when limit reached
+            await status_msg.edit_text(
+                f"🚫 <code>{mobile}</code> — <b>Limit reached</b>\n\n"
+                "👉 Naya <b>10-digit mobile number</b> bhejein (ya /cancel):"
+            )
+            await state.set_state(BotStates.waiting_mobile)
+            await state.update_data(prompt_chat_id=status_msg.chat.id, prompt_msg_id=status_msg.message_id)
+            return
+
+        # Show Retry for non-limit failure if tries remain
+        next_try = attempt + 1
+        await status_msg.edit_text(
+            f"❌ <code>{mobile}</code> ({attempt}/{MAX_TRIES_PER_NUMBER}) — {err_msg}",
+            reply_markup=retry_number_inline_kb(mobile, next_try),
+        )
+        next_prompt = await bot.send_message(
+            chat_id,
+            "👉 Naya <b>10-digit mobile number</b> bhejein (ya upar Retry /cancel karein):",
+        )
+        await state.set_state(BotStates.waiting_mobile)
+        await state.update_data(prompt_chat_id=next_prompt.chat.id, prompt_msg_id=next_prompt.message_id)
+        return
+
+    used_for_num.append(res["email"])
+    used_emails_map[mobile] = used_for_num
+
+    await state.update_data(
+        used_emails_map=used_emails_map,
+        reg_session={
+            "user_key": res["user_key"],
+            "data_key": res["data_key"],
+            "cookies": res["cookies"],
+            "mobile": mobile,
+            "name": saved_name,
+            "email": res["email"],
+            "pincode": res["pincode"],
+            "attempt": attempt,
+        },
+        otp_prompt_msg_id=status_msg.message_id,
+    )
+    await state.set_state(BotStates.waiting_otp)
+
+    await status_msg.edit_text(
+        f"<code>{mobile}</code> ({attempt}/{MAX_TRIES_PER_NUMBER}) — <b>OTP sent</b>\n"
+        f"• Gmail: <code>{res['email']}</code>\n\n"
+        "📩 <b>6-digit OTP bhejein</b>\n/cancel"
     )
 
 
 @router.message(F.text == "🎁 Claim Reward")
 async def btn_claim_reward(message: Message, state: FSMContext) -> None:
+    # Keep "🎁 Claim Reward" button message intact (do NOT delete it)
+    await state.clear()
     user = await check_approved(message)
     if not user:
         return
 
     if not user.get("saved_name"):
-        prompt = await message.answer("👤 Pehle apna <b>Name</b> set karein:\nApna Full Name bhejein:")
+        prompt = await message.answer("👤 Pehle apna <b>Name</b> bhejein (ya /cancel):")
         await state.set_state(BotStates.waiting_name)
         await state.update_data(prompt_chat_id=prompt.chat.id, prompt_msg_id=prompt.message_id)
-        await safe_delete_message(message)
         return
 
     if not is_valid_api_key(user.get("xsolve_key", "")):
         prompt = await message.answer(
-            "🔑 Pehle apni valid <b>32-character XSolve API Key</b> add karein:\n"
-            "Example: <code>ad3df09251b30eed5d95cf1033fff430</code>"
+            "🔑 Pehle apni <b>32-char XSolve API Key</b> bhejein:\n"
+            "Example: <code>ad3df09251b30eed5d95cf1033fff430</code>\n/cancel"
         )
         await state.set_state(BotStates.waiting_key)
         await state.update_data(prompt_chat_id=prompt.chat.id, prompt_msg_id=prompt.message_id)
-        await safe_delete_message(message)
         return
 
-    prompt = await message.answer(
-        f"📱 <b>10-Digit Mobile Number Bhejein</b>\n"
-        f"• Name: <b>{user['saved_name']}</b>\n"
-        f"• XSolve Key: <code>{mask_key(user['xsolve_key'])}</code>"
-    )
+    prompt = await message.answer("📱 <b>10-Digit Mobile Number Bhejein</b> (ya /cancel):")
     await state.set_state(BotStates.waiting_mobile)
     await state.update_data(prompt_chat_id=prompt.chat.id, prompt_msg_id=prompt.message_id)
-    await safe_delete_message(message)
 
 
 @router.message(BotStates.waiting_mobile)
 async def handle_mobile_input(message: Message, state: FSMContext, bot: Bot) -> None:
+    text = (message.text or "").strip()
+    if text in MENU_BUTTONS or text.startswith("/"):
+        await state.clear()
+        return
+
     user = await check_approved(message)
     if not user:
         return
 
-    text = (message.text or "").strip()
-    if text in ("🎁 Claim Reward", "🔑 Add Key", "👤 Set Name", "📊 My Stats", "👑 Admin Panel"):
-        await state.clear()
-        return
-
     mobile = re.sub(r"\D", "", text)
     if len(mobile) != 10:
-        await message.answer("⚠️ Invalid number! Sahi <b>10-digit mobile number</b> bhejein:")
+        await message.answer("⚠️ Sahi <b>10-digit mobile number</b> bhejein (ya /cancel):")
         return
 
     data = await state.get_data()
@@ -1102,136 +1242,89 @@ async def handle_mobile_input(message: Message, state: FSMContext, bot: Bot) -> 
         except Exception:
             pass
 
-    status_msg = await message.answer(
-        f"⏳ <b>Live Status — <code>{mobile}</code></b>\n"
-        "• IP & Session ready..."
+    await run_number_registration(
+        bot=bot,
+        chat_id=message.chat.id,
+        user_id=message.from_user.id,
+        xsolve_key=user["xsolve_key"],
+        saved_name=user["saved_name"],
+        mobile=mobile,
+        state=state,
+        attempt=1,
     )
 
-    loop = asyncio.get_running_loop()
-    step_queue: asyncio.Queue[str] = asyncio.Queue()
 
-    def on_step(step_line: str) -> None:
-        loop.call_soon_threadsafe(step_queue.put_nowait, step_line)
+@router.callback_query(F.data.startswith("retry_num:"))
+async def cb_retry_number(callback: CallbackQuery, state: FSMContext, bot: Bot) -> None:
+    parts = callback.data.split(":")
+    mobile = re.sub(r"\D", "", parts[1]) if len(parts) > 1 else ""
+    attempt = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 2
 
-    completed_steps: List[str] = []
-
-    async def pump_steps() -> None:
-        while True:
-            line = await step_queue.get()
-            if not completed_steps or completed_steps[-1] != line:
-                completed_steps.append(line)
-            body = "\n".join(f"• {s}" for s in completed_steps)
-            try:
-                await status_msg.edit_text(
-                    f"⏳ <b>Live Status — <code>{mobile}</code></b>\n{body}"
-                )
-            except Exception:
-                pass
-
-    reg_task = asyncio.create_task(
-        asyncio.to_thread(
-            start_registration_sync,
-            user["xsolve_key"],
-            user["saved_name"],
-            mobile,
-            on_step,
-        )
-    )
-    pump_task = asyncio.create_task(pump_steps())
-
-    try:
-        res = await reg_task
-    finally:
-        pump_task.cancel()
-        await asyncio.gather(pump_task, return_exceptions=True)
-
-    while not step_queue.empty():
-        extra = step_queue.get_nowait()
-        if not completed_steps or completed_steps[-1] != extra:
-            completed_steps.append(extra)
-
-    if not res.get("ok"):
-        err_msg = res.get("message", "Registration failed")
-        await state.set_state(BotStates.waiting_mobile)
-        prefix = "🚫 <b>Number Limit Reached!</b>" if res.get("limit_reached") else "❌ <b>Registration Failed</b>"
-        steps_block = "\n".join(f"• {s}" for s in completed_steps)
-        await status_msg.edit_text(
-            f"{prefix}\n"
-            f"• Number: <code>{mobile}</code>\n"
-            f"{steps_block}\n"
-            f"• Reason: <code>{err_msg}</code>\n\n"
-            "👉 <b>Naya 10-digit mobile number bhejein:</b>"
-        )
+    if len(mobile) != 10:
+        await callback.answer("Invalid number", show_alert=True)
         return
 
-    await state.update_data(
-        reg_session={
-            "user_key": res["user_key"],
-            "data_key": res["data_key"],
-            "cookies": res["cookies"],
-            "proxy_url": res.get("proxy_url"),
-            "mobile": mobile,
-            "name": user["saved_name"],
-            "email": res["email"],
-            "pincode": res["pincode"],
-        },
-        otp_prompt_msg_id=status_msg.message_id,
-    )
-    await state.set_state(BotStates.waiting_otp)
-
-    ip_line = f"\n• IP: <code>{res['detected_ip']}</code>" if res.get("detected_ip") else ""
-    await status_msg.edit_text(
-        f"✅ <b>OTP Sent!</b>\n"
-        f"• Number: <code>{mobile}</code>\n"
-        f"• Name: <b>{user['saved_name']}</b>\n"
-        f"• Pincode: <code>{res['pincode']}</code>{ip_line}\n"
-        f"• OTP Validity: <b>2 min</b>\n\n"
-        "📩 <b>SMS par aaya OTP dalein (next minute ke pehle 10s mein fire hoga):</b>"
-    )
-
-
-async def wait_next_minute_first_10s_with_timer(wait_msg: Message, otp: str) -> None:
-    now = datetime.datetime.now()
-    next_minute = now.replace(second=0, microsecond=0) + datetime.timedelta(minutes=1)
-    target_sec = random.uniform(0.4, 8.5)
-    target_time = next_minute + datetime.timedelta(seconds=target_sec)
-    target_str = target_time.strftime("%H:%M:%S")
-
-    while True:
-        current = datetime.datetime.now()
-        remaining = (target_time - current).total_seconds()
-        if remaining <= 0:
-            break
-        rem_int = max(1, int(round(remaining)))
+    if attempt > MAX_TRIES_PER_NUMBER:
+        await callback.answer("Limit reached!", show_alert=True)
         try:
-            await wait_msg.edit_text(
-                f"⏱️ <b>OTP Timer Armed (2m valid)</b>\n"
-                f"• OTP: <code>{otp}</code>\n"
-                f"• Target Window: <b>Next minute first 10s</b> (<code>{target_str}</code>)\n"
-                f"• <b>Firing in {rem_int}s...</b>"
-            )
+            await callback.message.edit_text(f"🚫 <code>{mobile}</code> — <b>Limit reached</b>")
         except Exception:
             pass
-        sleep_chunk = min(2.0, remaining)
-        await asyncio.sleep(max(0.05, sleep_chunk))
+        return
 
+    user = await upsert_user(
+        callback.from_user.id, callback.from_user.username, callback.from_user.first_name
+    )
+    if not is_admin(callback.from_user.id) and user.get("status") != "approved":
+        await callback.answer("Not approved", show_alert=True)
+        return
+
+    if not user.get("saved_name") or not is_valid_api_key(user.get("xsolve_key", "")):
+        await callback.answer("Pehle Name aur 32-char API Key set karein", show_alert=True)
+        return
+
+    # Remove retry button from old message once clicked
     try:
-        await wait_msg.edit_text(
-            f"🚀 <b>Firing OTP Now ({target_str})...</b>"
-        )
+        await callback.message.edit_reply_markup(reply_markup=None)
     except Exception:
         pass
+
+    data = await state.get_data()
+    p_chat = data.get("prompt_chat_id")
+    p_mid = data.get("prompt_msg_id")
+    if p_chat and p_mid:
+        try:
+            await bot.delete_message(p_chat, p_mid)
+        except Exception:
+            pass
+
+    await callback.answer(f"Retrying ({attempt}/{MAX_TRIES_PER_NUMBER})...")
+    await run_number_registration(
+        bot=bot,
+        chat_id=callback.message.chat.id,
+        user_id=callback.from_user.id,
+        xsolve_key=user["xsolve_key"],
+        saved_name=user["saved_name"],
+        mobile=mobile,
+        state=state,
+        attempt=attempt,
+    )
 
 
 @router.message(BotStates.waiting_otp)
 async def handle_otp_input(message: Message, state: FSMContext, bot: Bot) -> None:
+    raw_txt = (message.text or "").strip()
+    if raw_txt in MENU_BUTTONS or raw_txt.startswith("/"):
+        await state.clear()
+        return
+
     user = await check_approved(message)
     if not user:
         return
 
-    otp = re.sub(r"\D", "", (message.text or "").strip())
-    if len(otp) < 4 or len(otp) > 8:
-        await message.answer("⚠️ Sahi <b>OTP</b> digits bhejein:")
+    otp = re.sub(r"\D", "", raw_txt)
+    if len(otp) != 6:
+        await message.answer("⚠️ Sahi <b>6-digit OTP</b> bhejein (ya /cancel):")
         return
 
     data = await state.get_data()
@@ -1250,8 +1343,11 @@ async def handle_otp_input(message: Message, state: FSMContext, bot: Bot) -> Non
         await message.answer("⚠️ Session expire ho gaya. <b>🎁 Claim Reward</b> se dubara try karein.")
         return
 
-    wait_msg = await message.answer(f"⏱️ <b>OTP Timer Set</b> for <code>{otp}</code>...")
-    await wait_next_minute_first_10s_with_timer(wait_msg, otp)
+    cur_attempt = int(reg_session.get("attempt", 1))
+    mobile = reg_session["mobile"]
+    verify_msg = await message.answer(
+        f"<code>{mobile}</code> ({cur_attempt}/{MAX_TRIES_PER_NUMBER}) — Verifying OTP..."
+    )
 
     result = await asyncio.to_thread(
         verify_otp_sync,
@@ -1259,7 +1355,6 @@ async def handle_otp_input(message: Message, state: FSMContext, bot: Bot) -> Non
         reg_session["data_key"],
         reg_session["cookies"],
         otp,
-        reg_session.get("proxy_url"),
     )
 
     status_code = result.get("statusCode", 400)
@@ -1284,22 +1379,23 @@ async def handle_otp_input(message: Message, state: FSMContext, bot: Bot) -> Non
         )
 
         if not is_better_luck:
+            # WON -> NEVER show retry button
             await record_verification_result(
                 user_id=message.from_user.id,
-                mobile=reg_session["mobile"],
+                mobile=mobile,
                 used_name=reg_session["name"],
                 won=True,
                 win_type=win_type,
                 reward_code=reward,
                 raw_json=raw_str,
             )
-            next_prompt = await message.answer(
-                f"🎉 <b>CONGRATULATIONS — YOU WON!</b> 🎉\n\n"
-                f"• Number: <code>{reg_session['mobile']}</code>\n"
+            await verify_msg.edit_text(
+                f"🎉 <b>YOU WON!</b>\n"
+                f"• Number: <code>{mobile}</code>\n"
                 f"• Win Type: <b>{win_type}</b>\n"
-                f"• Reward Code: <code>{reward}</code>\n\n"
-                "👉 Agla <b>10-digit mobile number</b> bhejein:"
+                f"• Reward Code: <code>{reward}</code>"
             )
+            next_prompt = await message.answer("👉 Agla <b>10-digit mobile number</b> bhejein (ya /cancel):")
             await state.set_state(BotStates.waiting_mobile)
             await state.update_data(prompt_chat_id=next_prompt.chat.id, prompt_msg_id=next_prompt.message_id)
 
@@ -1312,69 +1408,112 @@ async def handle_otp_input(message: Message, state: FSMContext, bot: Bot) -> Non
                 try:
                     await bot.send_message(
                         ADMIN_ID,
-                        f"🏆 <b>NEW WIN ALERT!</b>\n\n"
+                        f"🏆 <b>NEW WIN!</b>\n"
                         f"• User: {uname} (<code>{message.from_user.id}</code>)\n"
-                        f"• Number: <code>{reg_session['mobile']}</code>\n"
-                        f"• Win Type: <b>{win_type}</b>\n"
-                        f"• Reward Code: <code>{reward}</code>",
+                        f"• Number: <code>{mobile}</code>\n"
+                        f"• Code: <code>{reward}</code>",
                     )
                 except Exception:
                     pass
         else:
+            # Better Luck Next Time -> Show Retry if cur_attempt < 3, else Limit Reached (NO Retry)
             await record_verification_result(
                 user_id=message.from_user.id,
-                mobile=reg_session["mobile"],
+                mobile=mobile,
                 used_name=reg_session["name"],
                 won=False,
                 raw_json=raw_str,
             )
-            next_prompt = await message.answer(
-                f"😔 <b>Better Luck Next Time!</b>\n\n"
-                f"• Number: <code>{reg_session['mobile']}</code> (Verified ✅)\n"
-                f"• Response: <code>{msg_text or 'No Reward Won'}</code>\n\n"
-                "👉 Agla <b>10-digit mobile number</b> bhejein:"
-            )
+            if cur_attempt < MAX_TRIES_PER_NUMBER:
+                await verify_msg.edit_text(
+                    f"😔 <b>Better Luck Next Time!</b> ({cur_attempt}/{MAX_TRIES_PER_NUMBER})\n"
+                    f"• Number: <code>{mobile}</code>",
+                    reply_markup=retry_number_inline_kb(mobile, cur_attempt + 1),
+                )
+            else:
+                await verify_msg.edit_text(
+                    f"🚫 <code>{mobile}</code> — <b>Limit reached</b> ({MAX_TRIES_PER_NUMBER}/{MAX_TRIES_PER_NUMBER})"
+                )
+
+            next_prompt = await message.answer("👉 Agla <b>10-digit mobile number</b> bhejein (ya /cancel):")
             await state.set_state(BotStates.waiting_mobile)
             await state.update_data(prompt_chat_id=next_prompt.chat.id, prompt_msg_id=next_prompt.message_id)
     else:
+        # OTP failed -> if limit message then NO retry; otherwise allow re-entering OTP OR Retry button
+        if is_limit_message(msg_text):
+            await verify_msg.edit_text(f"🚫 <code>{mobile}</code> — <b>Limit reached</b>")
+            next_prompt = await message.answer("👉 Naya <b>10-digit mobile number</b> bhejein (ya /cancel):")
+            await state.set_state(BotStates.waiting_mobile)
+            await state.update_data(prompt_chat_id=next_prompt.chat.id, prompt_msg_id=next_prompt.message_id)
+            return
+
+        retry_kb = retry_number_inline_kb(mobile, cur_attempt + 1)
         await state.set_state(BotStates.waiting_otp)
-        await wait_msg.edit_text(
-            f"❌ <b>OTP Verification Failed</b>\n"
-            f"• Reason: <code>{msg_text or 'Invalid OTP'}</code>\n\n"
-            "📩 Sahi <b>OTP</b> dubara dalein:"
+        await state.update_data(otp_prompt_msg_id=verify_msg.message_id)
+        await verify_msg.edit_text(
+            f"❌ <b>OTP Failed:</b> <code>{msg_text or 'Invalid OTP'}</code>\n"
+            "📩 Sahi <b>6-digit OTP</b> dubara bhejein (ya /cancel):",
+            reply_markup=retry_kb,
         )
 
 
 @router.message(F.text == "👑 Admin Panel")
-async def btn_admin_panel(message: Message) -> None:
+async def btn_admin_panel(message: Message, state: FSMContext) -> None:
+    await state.clear()
     if not is_admin(message.from_user.id):
         return
-    users = await get_all_users_summary()
-    wins = await get_all_wins()
-    total_verified = sum(u["verified_count"] for u in users)
-    approved_cnt = sum(1 for u in users if u["status"] == "approved")
-    pending_cnt = sum(1 for u in users if u["status"] == "pending")
+    await show_admin_panel(message)
+
+
+@router.message(BotStates.waiting_approve_id)
+async def handle_admin_approve_id(message: Message, state: FSMContext, bot: Bot) -> None:
+    if not is_admin(message.from_user.id):
+        await state.clear()
+        return
+
+    txt = (message.text or "").strip()
+    if txt in MENU_BUTTONS or txt.startswith("/"):
+        await state.clear()
+        return
+
+    digits = re.sub(r"\D", "", txt)
+    if not digits:
+        await message.answer("⚠️ Sahi numeric <b>User ID</b> bhejein (ya /cancel):")
+        return
+
+    target_uid = int(digits)
+    await approve_user_by_id(target_uid)
+    await state.clear()
+    await safe_delete_message(message)
 
     await message.answer(
-        f"👑 <b>Admin Dashboard</b>\n\n"
-        f"• Approved Users: <b>{approved_cnt}</b> | Pending: <b>{pending_cnt}</b>\n"
-        f"• Total Verified Numbers: <b>{total_verified}</b>\n"
-        f"• Total Wins / Codes: <b>{len(wins)}</b>\n"
-        f"• Proxies Loaded: <b>{len(PROXY_POOL)}</b>\n\n"
-        "Neeche se Users ki detail ya saare Win Codes dekhein:",
-        reply_markup=get_admin_inline_kb(),
+        f"✅ User ID <code>{target_uid}</code> <b>Approved</b> ho gaya hai!",
+        reply_markup=get_main_keyboard(message.from_user.id),
     )
+    try:
+        await bot.send_message(
+            target_uid,
+            "✅ <b>Aapka Access Approve Ho Gaya Hai!</b>",
+            reply_markup=get_main_keyboard(target_uid),
+        )
+    except Exception:
+        pass
 
 
 @router.callback_query(F.data.startswith("adm:"))
-async def cb_admin_panel(callback: CallbackQuery) -> None:
+async def cb_admin_panel(callback: CallbackQuery, state: FSMContext) -> None:
     if not is_admin(callback.from_user.id):
         await callback.answer("Unauthorized", show_alert=True)
         return
 
     action = callback.data.split(":")[1]
 
-    if action == "users":
+    if action == "approve_id":
+        await state.set_state(BotStates.waiting_approve_id)
+        await callback.message.answer("➕ Jis user ko approve karna hai uski <b>User ID</b> bhejein (ya /cancel):")
+        await callback.answer()
+
+    elif action == "users":
         users = await get_all_users_summary()
         if not users:
             await callback.message.answer("Abhi koi user nahi hai.")
@@ -1434,6 +1573,7 @@ async def main() -> None:
         raise RuntimeError("BOT_TOKEN is missing!")
 
     init_db()
+    await seed_initial_approved_users()
     bot = Bot(
         token=BOT_TOKEN,
         default=DefaultBotProperties(parse_mode=ParseMode.HTML),
@@ -1442,9 +1582,8 @@ async def main() -> None:
     dp.include_router(router)
 
     logger.info(
-        "GoldDrop Bot started | Admin: %s | Proxies: %d | Photo: %s",
+        "GoldDrop Bot started | Admin: %s | Photo: %s",
         ADMIN_ID,
-        len(PROXY_POOL),
         "OK" if REPO_PHOTO_BYTES else "MISSING",
     )
     await dp.start_polling(bot)
